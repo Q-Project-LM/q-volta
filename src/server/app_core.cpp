@@ -928,7 +928,7 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         if (vf == "mock") {
             new_venc = std::make_unique<qv::MockVisionEncoder>();
         } else if (!vf.empty() && vf != "none") {
-            const bool cu = backend == "cuda";
+            const bool cu = backend == "cuda" && std::getenv("QV_VISION_CPU") == nullptr;
             new_venc = qv::vision::Encoder::create(vf, cu);
             std::fprintf(stderr, "[qv_server] vision: %s (%s encoder, image tokens = ceil(h/40)*ceil(w/40), remote images %s, local root '%s')\n", vf.c_str(), new_venc->backend(),
                          o.allow_remote_images ? "ALLOWED" : "off", o.image_root.c_str());
