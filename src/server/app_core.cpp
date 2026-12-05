@@ -82,6 +82,10 @@ Value App::model_json() const {
     arch.set("input_modalities", std::move(in));
     arch.set("output_modalities", std::move(out));
     m.set("architecture", std::move(arch));
+    Value capabilities = Value::array();
+    capabilities.push("completion");
+    if (venc) capabilities.push("vision");
+    m.set("capabilities", std::move(capabilities));
     m.set("created", started_at);
     m.set("owned_by", "q-volta");
     Value meta = Value::object();
@@ -181,6 +185,7 @@ void App::handle_models(http::Conn& c) {
     e.set("tags", std::move(tags));
     Value caps = Value::array();
     caps.push("completion");
+    if (venc) caps.push("vision");
     e.set("capabilities", std::move(caps));
     e.set("parameters", "");
     Value det = Value::object();
