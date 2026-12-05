@@ -50,3 +50,28 @@ The server tokenizer was checked against the Hugging Face `tokenizers` library o
 
 * MTP vs plain decode at a 102K-token prompt (Tess q3a5, 597 generated tokens in both runs): plain 93.2 tok/s (`--mtp-max-ctx 65536`) vs MTP 79.6 tok/s (`--mtp-max-ctx 0`), prefill 1362 tok/s in both.
 * Teacher-forced NLL, 2048-token windows at 0 / 8192 / 16384 of one repo text (24.5K tokens; `qv_ink_nll`, nats): Inkling q3a5 0.774 / 0.270 / 0.639, Tess q3a5 0.767 / 0.266 / 0.621. Standard error 0.02-0.04 per window, so single windows are within noise; the sign is the same in all three.
+
+## Small CUDA GPUs
+
+The default CUDA build includes native SM 75 kernels for Turing. To build for
+Turing alone, configure with `-DCMAKE_CUDA_ARCHITECTURES=75`.
+
+`QV_INK_WEIGHT_VRAM_MIB` limits the part of the Inkling text checkpoint loaded
+into VRAM. The rest stays in pinned host RAM, and CUDA reads it over PCIe. Leave
+room for the KV cache, prefill workspaces and the MTP sidecar when setting the
+budget. For a 6 GiB card, start with a single slot and compact prefill:
+
+```bash
+QV_INK_WEIGHT_VRAM_MIB=2560 QV_VISION_CPU=1 qv_server \
+  --model inkling2-mini-q3a5.qv --backend cuda --kv int4 \
+  --ctx-size 65536 --parallel 1 --prefill-chunk 64 --port 8000
+```
+
+The pinned RAM requirement depends on the checkpoint size. PCIe reads reduce
+generation speed compared with keeping all weights in VRAM.
+
+With the 2,560 MiB weight budget, Inkling-2-Mini-Unbound Q4A5 used 4,285 MiB
+total device memory on a V100 with the 65,536-token slot, depth-3 MTP and CPU
+vision. Short text and image generation both passed. The text smoke test ran at
+about 10 tokens/s. This measures the low-memory path on Volta. The Turing binary
+was compiled for SM 75 and still needs a hardware run on an RTX 2060.

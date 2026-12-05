@@ -1,6 +1,7 @@
 // CUDA backend: Inkling-2-Mini (inkling2_loop) engine. Decode step = one CUDA graph (no host sync, expert ids stay on the device).
 // Spec: docs/INKLING_SPEC.md. Design/measurements: docs/INKLING_ENGINE.md.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -86,7 +87,6 @@ class InklingEngine final : public Engine {
         if (h_tp_) cudaFreeHost(h_tp_);
         for (int i = 0; i < 9; ++i) if (g_mtp_[i]) cudaGraphExecDestroy(g_mtp_[i]);
         for (void* p : allocs_) cudaFree(p);
-        cudaFree(weights_);
         if (mw_) cudaFree(mw_);
         cudaStreamDestroy(stream_);
     }
@@ -437,7 +437,11 @@ class InklingEngine final : public Engine {
     static constexpr int NSPLIT_L = 8, NSPLIT_G = 64;
     EngineOptions opt_;
     cudaStream_t stream_{};
-    uint8_t* weights_ = nullptr;
+    struct DeviceFree { void operator()(uint8_t* p) const { cudaFree(p); } };
+    struct HostFree { void operator()(uint8_t* p) const { cudaFreeHost(p); } };
+    std::unique_ptr<uint8_t, DeviceFree> weights_;
+    std::unique_ptr<uint8_t, HostFree> host_weights_;
+    uint8_t* mapped_weights_ = nullptr;
     size_t weights_bytes_ = 0, state_bytes_ = 0;
     std::vector<void*> allocs_;
     cudaGraphExec_t g_fwd_ = nullptr, g_dec_ = nullptr;
@@ -481,32 +485,71 @@ class InklingEngine final : public Engine {
         return b;
     }
 
+    const uint8_t* weight_at(size_t offset) const {
+        return offset < weights_bytes_ ? weights_.get() + offset : mapped_weights_ + (offset - weights_bytes_);
+    }
+
     void load_weights(const ModelFile& mf) {
+        constexpr size_t mib = 1u << 20;
         weights_bytes_ = mf.bin_size;
-        QV_CUDA_CHECK(cudaMalloc(&weights_, weights_bytes_));
-        FILE* f = std::fopen(mf.bin_path.c_str(), "rb");
+        if (const char* budget = std::getenv("QV_INK_WEIGHT_VRAM_MIB")) {
+            size_t limit = 0;
+            const char* end = budget + std::strlen(budget);
+            const auto [ptr, error] = std::from_chars(budget, end, limit);
+            if (error != std::errc{} || ptr != end || limit == 0 || limit > SIZE_MAX / mib)
+                throw std::runtime_error("QV_INK_WEIGHT_VRAM_MIB must be a positive number of MiB");
+            weights_bytes_ = std::min(weights_bytes_, limit * mib);
+            // Split only between blobs. Each CUDA projection needs a contiguous
+            // address for its entire set of quant codes, metadata or scales.
+            size_t previous;
+            do {
+                previous = weights_bytes_;
+                for (const auto& [name, t] : mf.tensors) {
+                    for (auto [off, size] : {std::pair{t.off, t.nbytes}, std::pair{t.off_q, t.nbytes_q},
+                                            std::pair{t.off_sm, t.nbytes_sm}, std::pair{t.off_rs, t.nbytes_rs}}) {
+                        if (off < weights_bytes_ && size > weights_bytes_ - off) weights_bytes_ = off;
+                    }
+                }
+            } while (weights_bytes_ != previous);
+            if (!weights_bytes_) throw std::runtime_error("Inkling VRAM weight budget is below the first tensor boundary");
+        }
+
+        auto checked = [](cudaError_t status) {
+            if (status != cudaSuccess)
+                throw std::runtime_error(std::string("Inkling weight allocation/upload: ") + cudaGetErrorString(status));
+        };
+        std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(mf.bin_path.c_str(), "rb"), &std::fclose);
         if (!f) throw std::runtime_error("cannot open " + mf.bin_path);
-        const size_t CH = 256u << 20;
-        void* pinned;
-        QV_CUDA_CHECK(cudaMallocHost(&pinned, CH));
-        size_t off = 0;
-        while (off < weights_bytes_) {
-            size_t n = std::fread(pinned, 1, std::min(CH, weights_bytes_ - off), f);
-            if (n == 0) throw std::runtime_error("short read on weights");
-            QV_CUDA_CHECK(cudaMemcpy(weights_ + off, pinned, n, cudaMemcpyHostToDevice));
+        uint8_t* buffer = nullptr;
+        checked(cudaMalloc(&buffer, weights_bytes_));
+        weights_.reset(buffer);
+        constexpr size_t chunk = 256 * mib;
+        checked(cudaMallocHost(&buffer, std::min(chunk, weights_bytes_)));
+        std::unique_ptr<uint8_t, HostFree> staging(buffer);
+        for (size_t off = 0; off < weights_bytes_;) {
+            const size_t n = std::min(chunk, weights_bytes_ - off);
+            if (std::fread(staging.get(), 1, n, f.get()) != n) throw std::runtime_error("short read on weights");
+            checked(cudaMemcpy(weights_.get() + off, staging.get(), n, cudaMemcpyHostToDevice));
             off += n;
         }
-        cudaFreeHost(pinned);
-        std::fclose(f);
+        staging.reset();
+        const size_t host_bytes = mf.bin_size - weights_bytes_;
+        if (host_bytes) {
+            checked(cudaHostAlloc(&buffer, host_bytes, cudaHostAllocMapped));
+            host_weights_.reset(buffer);
+            checked(cudaHostGetDevicePointer(&mapped_weights_, buffer, 0));
+            if (std::fread(buffer, 1, host_bytes, f.get()) != host_bytes) throw std::runtime_error("short read on weights");
+            std::fprintf(stderr, "Inkling weights: %zu MiB VRAM, %zu MiB mapped RAM\n", weights_bytes_ / mib, host_bytes / mib);
+        }
     }
     QMat qmat(const ModelFile& mf, const std::string& n) {
         const TensorInfo& t = mf.at(n);
         if (t.kind != Kind::Quant || !t.meta8) throw std::runtime_error(n + " is not a meta8 quantized tensor");
         if (t.group != 64 && t.group != 128) throw std::runtime_error("group must be 64 or 128");
         QMat m;
-        m.sm8 = (const uint16_t*)(weights_ + t.off_sm);
-        m.rs = (const __half*)(weights_ + t.off_rs);
-        m.q = (const uint32_t*)(weights_ + t.off_q);
+        m.sm8 = (const uint16_t*)(weight_at(t.off_sm));
+        m.rs = (const __half*)(weight_at(t.off_rs));
+        m.q = (const uint32_t*)(weight_at(t.off_q));
         m.zlo = -0.25f * (float)((1 << t.bits) - 1);
         m.zstep = (float)(1.5 * (double)((1 << t.bits) - 1) / 255.0);
         m.N = (int)t.shape[t.shape.size() - 2];
@@ -519,9 +562,9 @@ class InklingEngine final : public Engine {
         const TensorInfo& t = mf.at(n);
         if (t.kind != Kind::Quant || !t.meta8 || !t.stacked()) throw std::runtime_error(n + " is not a stacked meta8 tensor");
         ik::ExpertW e;
-        e.q = (const uint32_t*)(weights_ + t.off_q);
-        e.sm8 = (const uint16_t*)(weights_ + t.off_sm);
-        e.rs = (const __half*)(weights_ + t.off_rs);
+        e.q = (const uint32_t*)(weight_at(t.off_q));
+        e.sm8 = (const uint16_t*)(weight_at(t.off_sm));
+        e.rs = (const __half*)(weight_at(t.off_rs));
         e.N = (int)t.shape[1];
         e.K = (int)t.shape[2];
         e.bits = t.bits;
@@ -533,12 +576,12 @@ class InklingEngine final : public Engine {
     const float* f32(const ModelFile& mf, const std::string& n) {
         const TensorInfo& t = mf.at(n);
         if (t.kind != Kind::F32) throw std::runtime_error(n + " is not f32");
-        return (const float*)(weights_ + t.off);
+        return (const float*)(weight_at(t.off));
     }
     DMat16 f16(const ModelFile& mf, const std::string& n) {
         const TensorInfo& t = mf.at(n);
         if (t.kind != Kind::F16) throw std::runtime_error(n + " is not f16");
-        return DMat16{(const __half*)(weights_ + t.off), (int)t.shape[0], (int)t.shape[1]};
+        return DMat16{(const __half*)(weight_at(t.off)), (int)t.shape[0], (int)t.shape[1]};
     }
 
     void bind(const ModelFile& mf) {
@@ -615,8 +658,8 @@ class InklingEngine final : public Engine {
         // merged message queries [12 loop layers][4 = query,key,value,mlp][H]
         std::vector<float> mq((size_t)12 * 4 * ik::H);
         std::vector<float> a(12 * 2 * ik::H), b(12 * 2 * ik::H);
-        QV_CUDA_CHECK(cudaMemcpy(a.data(), weights_ + mf.at(P + "middle_cycle_cross_pass_queries").off, a.size() * 4, cudaMemcpyDeviceToHost));
-        QV_CUDA_CHECK(cudaMemcpy(b.data(), weights_ + mf.at(P + "middle_cycle_cross_pass_kv_queries").off, b.size() * 4, cudaMemcpyDeviceToHost));
+        QV_CUDA_CHECK(cudaMemcpy(a.data(), weight_at(mf.at(P + "middle_cycle_cross_pass_queries").off), a.size() * 4, cudaMemcpyDefault));
+        QV_CUDA_CHECK(cudaMemcpy(b.data(), weight_at(mf.at(P + "middle_cycle_cross_pass_kv_queries").off), b.size() * 4, cudaMemcpyDefault));
         for (int li = 0; li < 12; ++li) {
             auto cp = [&](int dst, const float* src) { std::memcpy(&mq[((size_t)li * 4 + dst) * ik::H], src, ik::H * 4); };
             cp(0, &a[((size_t)li * 2 + 0) * ik::H]);

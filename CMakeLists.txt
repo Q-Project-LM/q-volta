@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 # Tesla V100 (Volta). Must be set before project(): project() otherwise pre-fills a default (52).
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 70)
+  set(CMAKE_CUDA_ARCHITECTURES 70-real 75)
 endif()
 option(QV_CUDA "Build the CUDA engine, kernels and tests" ON)
 if(QV_CUDA)
