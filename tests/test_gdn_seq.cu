@@ -175,6 +175,33 @@ int main() {
         timeit([&] { conv_seq(in.d_conv_in, p.dconvw, cs, co, Cc, T, 0); });
         CK(cudaDeviceSynchronize());
     }
+    // sigmoid_gate = true (Qwen4 GDN variant)
+    {
+        printf("sigmoid_gate T=64\n");
+        const int T = 64;
+        Inputs in = make_inputs(T, g);
+        float *st_a = up(st0), *st_b = up(st0);
+        size_t no = (size_t)T * Hv * DV;
+        float *of_a = dalloc(no), *of_b = dalloc(no);
+        GdnSeqArgs sa = seq_args(in, p, st_a, nullptr, of_a, 0, T);
+        sa.sigmoid_gate = true;
+        gdn_seq(sa, 0);
+        for (int t = 0; t < T; ++t) {
+            GdnStepArgs ra{};
+            ra.conv_out = in.d_conv_out + (size_t)t * Cc; ra.alpha = in.d_alpha + (size_t)t * Hv;
+            ra.beta_logit = in.d_beta + (size_t)t * Hv; ra.A_neg = p.dA; ra.dt_bias = p.ddtb;
+            ra.z = in.d_z + (size_t)t * Hv * DV; ra.norm_w = p.dnw; ra.state = st_b; ra.out = of_b + (size_t)t * Hv * DV;
+            ra.n_k_heads = Hk; ra.n_v_heads = Hv; ra.dk = DK; ra.dv = DV; ra.eps = 1e-6f;
+            ra.sigmoid_gate = true;
+            gdn_step(ra, 0);
+        }
+        CK(cudaDeviceSynchronize());
+        check("gdn sigmoid out_f", relerr(down(of_a, no), down(of_b, no)), 1e-4);
+        check("gdn sigmoid state", relerr(down(st_a, st0.size()), down(st_b, st0.size())), 1e-4);
+        cudaFree(st_a); cudaFree(st_b); cudaFree(of_a); cudaFree(of_b);
+        cudaFree(in.d_conv_in); cudaFree(in.d_conv_out); cudaFree(in.d_alpha); cudaFree(in.d_beta); cudaFree(in.d_z);
+    }
+
     printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
     return fails ? 1 : 0;
 }

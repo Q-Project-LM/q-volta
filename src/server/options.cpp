@@ -2,6 +2,7 @@
 
 #include "core/json_doc.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -38,7 +39,17 @@ const OwnFlag kOwn[] = {
     {"--mock-loop", "mock-loop", 0}, {"--vision-file", "vision-file", 1}, {"--allow-remote-images", "allow-remote-images", 0}, {"--image-root", "image-root", 1},
     {"--image-max-side", "image-max-side", 1}, {"--image-token", "image-token", 1}, {"--mlock", "mlock", 0}, {"--no-mlock", "no-mlock", 0}, {"--mmap", "mmap", 0}, {"--no-mmap", "no-mmap", 0}, {"--mock-delay-us", "mock-delay-us", 1},
     {"--checkpoint-slots", "checkpoint-slots", 1}, {"--checkpoint-ram-mb", "checkpoint-ram-mb", 1}, {"--checkpoint-min-tokens", "checkpoint-min-tokens", 1}, {"--checkpoint-align", "checkpoint-align", 1},
+    {"--weight-vram-mb", "weight-vram-mb", 1}, {"--weight-vram-mib", "weight-vram-mb", 1},
+    {"--ngram-preload", "ngram-preload", 2}, {"--no-ngram-preload", "no-ngram-preload", 0},
+    {"--ngram-mlock", "ngram-mlock", 0}, {"--no-ngram-mlock", "no-ngram-mlock", 0},
+    {"--qwen4-no-asian-tokens", "qwen4-no-asian-tokens", 0}, {"--no-qwen4-no-asian-tokens", "no-qwen4-no-asian-tokens", 0},
+    {"--checkpoint-mlock", "checkpoint-mlock", 0}, {"--no-checkpoint-mlock", "no-checkpoint-mlock", 0},
 };
+
+std::string lower_ascii(std::string s) {
+    for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
+    return s;
+}
 
 bool truthy(const std::string& v) { return v == "1" || v == "on" || v == "enabled" || v == "true" || v == "yes"; }
 bool falsey(const std::string& v) { return v == "0" || v == "off" || v == "disabled" || v == "false" || v == "no"; }
@@ -100,6 +111,8 @@ const std::set<std::string>& handled() {
         "slot-save-path", "special", "cors-origins", "cors-methods", "cors-headers", "cors-credentials", "api-prefix", "min-keep", "grammar", "grammar-file", "json-schema", "json-schema-file", "help", "version",
         "backend", "kv", "kv4-kmode", "mtp", "no-mtp", "mtp-grammar", "no-mtp-grammar", "mtp-depth", "mtp-max-ctx", "mtp-file", "prefill-chunk", "tokenizer", "no-embedded-defaults", "max-queue", "mock-text", "mock-loop", "mock-delay-us",
         "checkpoint-slots", "checkpoint-ram-mb", "checkpoint-min-tokens", "checkpoint-align",
+        "weight-vram-mb", "ngram-preload", "no-ngram-preload",
+        "ngram-mlock", "no-ngram-mlock", "qwen4-no-asian-tokens", "no-qwen4-no-asian-tokens", "checkpoint-mlock", "no-checkpoint-mlock",
         "reasoning-preserve", "context-shift", "warmup", "flash-attn", "mlock", "mmap", "no-mmap", "perf", "escape", "verbosity", "log-colors", "log-timestamps",
         "log-prefix", "kv-unified", "cache-idle-slots", "lora", "lora-scaled", "ssl-key-file", "ssl-cert-file", "hf-repo", "model-url", "docker-repo",
         "hf-file", "hf-token", "offline", "no-mlock", "vision-file", "allow-remote-images", "image-root", "image-max-side", "image-token",
@@ -210,7 +223,15 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
     else if (c == "json-schema") o.json_schema = val;
     else if (c == "json-schema-file") o.json_schema = read_file(val);
     else if (c == "backend") o.backend = val;
-    else if (c == "kv") { if (val == "int4") o.kv_mode = 1; else if (val == "fp16") o.kv_mode = 2; else if (val == "fp32") o.kv_mode = 0; else fail("--kv fp32|fp16|int4"); }
+    else if (c == "kv") {
+        const std::string l = lower_ascii(val);
+        if (l == "int4") o.kv_mode = 1;
+        else if (l == "fp16") o.kv_mode = 2;
+        else if (l == "fp32") o.kv_mode = 0;
+        else if (l == "int8") o.kv_mode = 3;
+        else if (l == "int8_4" || l == "int8-4") o.kv_mode = 4;
+        else fail("--kv fp32|fp16|int8|int8_4|int4");
+    }
     else if (c == "kv4-kmode") o.kv4_kmode = val == "token" ? 1 : 0;
     else if (c == "mtp") o.mtp = true;
     else if (c == "no-mtp") o.mtp = false;
@@ -235,6 +256,31 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
     else if (c == "checkpoint-ram-mb") o.checkpoint_ram_mb = std::max(0, to_int(val, flag));
     else if (c == "checkpoint-align") o.checkpoint_align = to_int(val, flag);
     else if (c == "checkpoint-min-tokens") o.checkpoint_min_tokens = std::max(0, to_int(val, flag));
+    else if (c == "weight-vram-mb") {
+        std::string l = val;
+        for (char& ch : l) ch = (char)std::tolower((unsigned char)ch);
+        if (l == "auto" || l == "unlimited" || l == "all") o.weight_vram_mb = -1;
+        else {
+            try {
+                size_t p = 0;
+                long long v = std::stoll(val, &p);
+                if (p != val.size() || v < 0) throw 1;
+                o.weight_vram_mb = (int64_t)v;
+            } catch (...) { fail("invalid value '" + val + "' for " + flag); }
+        }
+    } else if (c == "ngram-preload") {
+        const std::string l = lower_ascii(val);
+        if (l == "auto") o.ngram_preload = 2;
+        else if (truthy(l)) o.ngram_preload = 1;
+        else if (falsey(l)) o.ngram_preload = 0;
+        else fail("invalid value '" + val + "' for " + flag + " (expected true|false|auto)");
+    } else if (c == "no-ngram-preload") o.ngram_preload = 0;
+    else if (c == "ngram-mlock") o.ngram_mlock = 1;
+    else if (c == "no-ngram-mlock") o.ngram_mlock = 0;
+    else if (c == "qwen4-no-asian-tokens") o.qwen4_no_asian_tokens = 1;
+    else if (c == "no-qwen4-no-asian-tokens") o.qwen4_no_asian_tokens = 0;
+    else if (c == "checkpoint-mlock") o.checkpoint_mlock = true;
+    else if (c == "no-checkpoint-mlock") o.checkpoint_mlock = false;
     else if (c == "lora" || c == "lora-scaled") fail("LoRA adapters are not applied at runtime by qv_server: merge the adapter at conversion time (tools/convert.py --lora DIR); refusing to start with " + flag);
     else if (c == "ssl-key-file" || c == "ssl-cert-file") fail("the server is built without SSL support (" + flag + ")");
     else if (c == "hf-repo" || c == "model-url" || c == "docker-repo") fail(flag + ": downloading models is not supported; pass a local Q-Volta model with -m");
@@ -307,8 +353,11 @@ int parse_args(int argc, char** argv, Options& o, bool& exit_now) {
                 else { std::fprintf(stderr, "error: expected value for argument: %s\n", a.c_str()); return 1; }
             } else if (r.arg == 2) {
                 if (has_inline) val = inline_val;
-                else if (i + 1 < argc && (truthy(argv[i + 1]) || falsey(argv[i + 1]) || std::string(argv[i + 1]) == "auto")) val = argv[++i];
-                else val = "on";
+                else if (i + 1 < argc) {
+                    const std::string next = lower_ascii(argv[i + 1]);
+                    if (truthy(next) || falsey(next) || next == "auto") val = argv[++i];
+                    else val = "on";
+                } else val = "on";
             }
             given.insert(r.canon);
             if (!handled().count(r.canon) && !r.own) o.warnings.push_back("flag " + a + " is accepted for llama-server compatibility but has no effect in qv_server");

@@ -805,7 +805,14 @@ std::string SchemaGrammarBuilder::build() const {
 std::string json_schema_to_grammar(const jd::Value& schema, SchemaOptions opt) {
     SchemaGrammarBuilder b(opt);
     try {
-        b.add_schema("", schema);
+        if (opt.thinking_forced_open && !opt.think_end.empty()) {
+            std::string u = add_until_rule(b, "qv-reasoning", opt.think_end);
+            std::string ws = b.add_rule("qv-think-ws", "[ \\t\\r\\n]{0,4}");
+            std::string body = b.add_schema("json-root", schema);
+            b.add_rule("root", u + " " + ws + " " + body);
+        } else {
+            b.add_schema("", schema);
+        }
     } catch (const std::invalid_argument& e) {
         std::string m = e.what();
         if (m.rfind("JSON schema conversion failed", 0) == 0) throw;
@@ -814,10 +821,16 @@ std::string json_schema_to_grammar(const jd::Value& schema, SchemaOptions opt) {
     return b.build();
 }
 
-std::string json_object_grammar() {
-    SchemaGrammarBuilder b;
+std::string json_object_grammar(SchemaOptions opt) {
+    SchemaGrammarBuilder b(opt);
     b.add_primitive("object");
-    b.add_rule("root", "object");
+    if (opt.thinking_forced_open && !opt.think_end.empty()) {
+        std::string u = add_until_rule(b, "qv-reasoning", opt.think_end);
+        std::string ws = b.add_rule("qv-think-ws", "[ \\t\\r\\n]{0,4}");
+        b.add_rule("root", u + " " + ws + " object");
+    } else {
+        b.add_rule("root", "object");
+    }
     return b.build();
 }
 

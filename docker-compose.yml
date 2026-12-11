@@ -15,6 +15,10 @@ services:
       resources:
         reservations:
           devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     restart: unless-stopped
   q-volta-cpu:
     profiles: ["cpu"]
@@ -25,4 +29,8 @@ services:
     ports: ["8081:8080"]
     volumes: ["${MODELS:-./models}:/models:ro"]
     command: ["--backend", "cpu", "--threads", "32"]
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     restart: unless-stopped

@@ -52,6 +52,9 @@ class InklingEngine final : public Engine {
    public:
     InklingEngine(const ModelFile& mf, const EngineOptions& opt) : opt_(opt) {
         kv4_ = opt.kv_mode == 1;
+        if (opt.kv_mode == 3 || opt.kv_mode == 4) {
+            std::fprintf(stderr, "warning: --kv int8/int8_4 is only implemented for Qwen4; falling back to fp16 KV cache\n");
+        }
         cfg_ = mf.cfg;
         const InklingConfig& k = cfg_.ink;
         if (cfg_.hidden != ik::H || cfg_.n_heads != ik::NH || cfg_.n_kv_heads != ik::NKV || cfg_.head_dim != ik::HD || k.n_experts != ik::NE ||

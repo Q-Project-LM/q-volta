@@ -23,6 +23,7 @@ struct GdnSeqArgs {
     float* out_f;             // [T][Hv*dv], may be null
     int n_k_heads, n_v_heads, dk, dv, T;
     float eps;
+    bool sigmoid_gate = false;
 };
 
 // One block per value head; loops over all T tokens in-kernel with the state resident in registers.

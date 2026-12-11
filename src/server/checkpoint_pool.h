@@ -1,21 +1,176 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace qv::server {
 
+namespace detail {
+
+#if defined(__linux__)
+inline bool checkpoint_mem_available_bytes(size_t& out) {
+    std::ifstream f("/proc/meminfo");
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.compare(0, 13, "MemAvailable:") == 0) {
+            const char* p = line.c_str() + 13;
+            while (*p == ' ' || *p == '\t') ++p;
+            unsigned long long kb = 0;
+            bool any = false;
+            while (*p >= '0' && *p <= '9') {
+                kb = kb * 10 + static_cast<unsigned long long>(*p - '0');
+                any = true;
+                ++p;
+            }
+            if (any) {
+                out = static_cast<size_t>(kb) * 1024ull;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+}  // namespace detail
+
+struct LockedBlob {
+    std::vector<uint8_t> data;
+    void* lock_addr = nullptr;
+    size_t lock_len = 0;
+    bool want_lock = false;
+
+    LockedBlob() = default;
+    explicit LockedBlob(std::vector<uint8_t>&& buf, bool mlock_enable = false)
+        : data(std::move(buf)) {
+        if (mlock_enable) lock();
+    }
+    ~LockedBlob() { unlock(); }
+
+    LockedBlob(const LockedBlob& other) : data(other.data) {
+        if (other.want_lock) lock();
+    }
+    LockedBlob& operator=(const LockedBlob& other) {
+        if (this == &other) return *this;
+        unlock();
+        data = other.data;
+        if (other.want_lock) lock();
+        return *this;
+    }
+    LockedBlob(LockedBlob&& other) noexcept
+        : data(std::move(other.data)),
+          lock_addr(other.lock_addr),
+          lock_len(other.lock_len),
+          want_lock(other.want_lock) {
+        other.lock_addr = nullptr;
+        other.lock_len = 0;
+        other.want_lock = false;
+    }
+    LockedBlob& operator=(LockedBlob&& other) noexcept {
+        if (this == &other) return *this;
+        unlock();
+        data = std::move(other.data);
+        lock_addr = other.lock_addr;
+        lock_len = other.lock_len;
+        want_lock = other.want_lock;
+        other.lock_addr = nullptr;
+        other.lock_len = 0;
+        other.want_lock = false;
+        return *this;
+    }
+
+    bool lock() {
+        unlock();
+        want_lock = true;
+#if !defined(_WIN32)
+        if (data.empty()) return false;
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps <= 0) return false;
+        const uintptr_t page = static_cast<uintptr_t>(ps);
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(data.data());
+        const uintptr_t end = begin + data.size();
+        // Lock only strictly interior whole pages so munlock never touches adjacent heap blocks.
+        const uintptr_t lo = (begin + page - 1) & ~(page - 1);
+        const uintptr_t hi = end & ~(page - 1);
+        if (hi <= lo) return false;
+        const size_t len = static_cast<size_t>(hi - lo);
+#if defined(__linux__)
+        size_t avail = 0;
+        constexpr size_t kMinHeadroom = 512ull << 20;
+        if (detail::checkpoint_mem_available_bytes(avail) && avail < kMinHeadroom) {
+            static std::atomic<bool> warned_oom{false};
+            if (!warned_oom.exchange(true)) {
+                std::fprintf(stderr,
+                             "warning: skipping checkpoint mlock: MemAvailable=%.1f MiB below 512 MiB headroom (continuing unlocked)\n",
+                             double(avail) / (1024.0 * 1024.0));
+            }
+            return false;
+        }
+#endif
+        if (::mlock(reinterpret_cast<void*>(lo), len) == 0) {
+            lock_addr = reinterpret_cast<void*>(lo);
+            lock_len = len;
+            return true;
+        }
+        static std::atomic<bool> warned_rlimit{false};
+        if (!warned_rlimit.exchange(true)) {
+            std::fprintf(stderr,
+                         "warning: checkpoint mlock failed (%.1f MiB, errno=%d %s); raise RLIMIT_MEMLOCK (ulimits.memlock=-1 in Docker) or pass --no-checkpoint-mlock\n",
+                         double(len) / (1024.0 * 1024.0), errno, std::strerror(errno));
+        }
+        return false;
+#else
+        return false;
+#endif
+    }
+
+    void unlock() noexcept {
+#if !defined(_WIN32)
+        if (lock_addr && lock_len) {
+            (void)::munlock(lock_addr, lock_len);
+        }
+#endif
+        lock_addr = nullptr;
+        lock_len = 0;
+        want_lock = false;
+    }
+
+    void clear() {
+        unlock();
+        data.clear();
+    }
+
+    bool is_locked() const { return lock_len != 0; }
+    size_t locked_bytes() const { return lock_len; }
+    size_t size() const { return data.size(); }
+    bool empty() const { return data.empty(); }
+};
+
 struct PromptCheckpoint {
     std::vector<int> tokens;
-    std::vector<uint8_t> blob;
+    LockedBlob blob;
     size_t bytes() const { return tokens.size() * sizeof(int) + blob.size(); }
+    bool is_locked() const { return blob.is_locked(); }
 };
 
 struct ParkedSlot {
     int kv_tokens = 0;
-    std::vector<uint8_t> kv_blob;
+    LockedBlob kv_blob;
     std::vector<PromptCheckpoint> points;
     long long last_used = 0;
 
@@ -23,6 +178,13 @@ struct ParkedSlot {
         size_t total = kv_blob.size();
         for (const auto& pt : points) total += pt.bytes();
         return total;
+    }
+    bool is_locked() const {
+        if (kv_blob.is_locked()) return true;
+        for (const auto& pt : points) {
+            if (pt.is_locked()) return true;
+        }
+        return false;
     }
 };
 

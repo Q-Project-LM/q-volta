@@ -5,10 +5,20 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace qv {
+
+struct DryParams {
+    float multiplier = 0.0f;       // <= 0 disabled
+    float base = 1.75f;            // < 1.0 disabled
+    int allowed_length = 2;
+    int penalty_last_n = 64;       // 0 disabled, < 0 whole history
+    std::vector<int> breaker_ids;  // single-token sequence breakers (first token of each breaker)
+    std::vector<int> history;      // history tokens BEFORE `first`
+};
 
 struct SpecSamplingParams {
     float temperature = 0.0f;  // <= 0 means greedy
@@ -17,7 +27,44 @@ struct SpecSamplingParams {
     float min_p = 0.0f;        // <= 0.0 disabled
     int min_keep = 0;
     uint64_t seed = 0;
+    DryParams dry;
 };
+
+inline void compute_dry_penalties(const int* hist, size_t n,
+                                  float multiplier, float base, int allowed_length, int penalty_last_n,
+                                  const std::vector<int>& breaker_ids,
+                                  std::vector<std::pair<int, float>>& out) {
+    out.clear();
+    if (multiplier <= 0.0f || base < 1.0f || n < 2 || penalty_last_n == 0) return;
+    const size_t win = penalty_last_n < 0 ? n : std::min<size_t>(n, (size_t)penalty_last_n);
+    const size_t beg = n - win;
+    auto is_br = [&](int t) {
+        if (breaker_ids.size() > 16) return std::binary_search(breaker_ids.begin(), breaker_ids.end(), t);
+        return std::find(breaker_ids.begin(), breaker_ids.end(), t) != breaker_ids.end();
+    };
+    if (is_br(hist[n - 1])) return;
+    size_t start = beg;
+    for (size_t i = n - 1; i-- > beg;) {
+        if (is_br(hist[i])) { start = i + 1; break; }
+    }
+    std::unordered_map<int, int> best;
+    constexpr int kMax = 64;
+    for (size_t i = beg + 1; i < n; ++i) {
+        int len = 0;
+        while (len < kMax && i >= beg + 1 + (size_t)len && n - 1 >= (size_t)len + start &&
+               hist[i - 1 - len] == hist[n - 1 - len] && i - 1 - len >= beg) {
+            ++len;
+        }
+        if (len >= allowed_length && !is_br(hist[i])) {
+            int& b = best[hist[i]];
+            b = std::max(b, len);
+        }
+    }
+    out.reserve(best.size());
+    for (const auto& [tok, len] : best) {
+        out.emplace_back(tok, -multiplier * std::pow(base, (float)(len - allowed_length)));
+    }
+}
 
 struct TokenConstraint {
     virtual ~TokenConstraint() = default;
@@ -78,7 +125,7 @@ inline void apply_filters_and_temp(std::vector<SpecCand>& cur, double z_full, fl
     }
     if (p.top_p < 1.0f) {
         double denom = 0.0;
-        if (trimmed || (full_vocab && p.top_k > 0)) {
+        if (trimmed || p.top_k > 0) {
             const float cmax = cur[0].val;
             for (const auto& c : cur) denom += std::exp((double)c.val - (double)cmax);
             double cum = 0.0;

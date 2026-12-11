@@ -58,10 +58,11 @@ void apply_kv(Options& o, const std::string& sec, const std::string& key, const 
     }
     if (key == "kv-dtype") {
         std::string v = norm_key(val);
-        if (v == "fp32" || v == "fp16" || v == "int4") {
+        if (v == "int8-4") v = "int8_4";
+        if (v == "fp32" || v == "fp16" || v == "int4" || v == "int8" || v == "int8_4") {
             apply_preset_option(o, "kv", v, msg);
         } else {
-            warn_once(key, "kv-dtype '" + val + "' is not supported by qv_server (supported: fp32, fp16, int4); falling back to int4");
+            warn_once(key, "kv-dtype '" + val + "' is not supported by qv_server (supported: fp32, fp16, int8, int8_4, int4); falling back to int4");
             apply_preset_option(o, "kv", "int4", msg);
         }
         return;

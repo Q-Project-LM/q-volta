@@ -215,6 +215,57 @@ static void test_schema() {
     // json_object builtin
     auto jo = Grammar::parse(json_object_grammar());
     CHECK(sm(jo, "{}") && sm(jo, R"({"a": [1, 2.5, "x", null, true], "b": {"c": {}}})") && !sm(jo, "[1]") && !sm(jo, "{\"a\":}") && !sm(jo, "{a:1}"));
+    // thinking_forced_open wraps JSON / schema grammars with reasoning up to think_end
+    {
+        SchemaOptions to;
+        to.thinking_forced_open = true;
+        auto jot = Grammar::parse(json_object_grammar(to));
+        CHECK(sm(jot, "Thinking step 1.\n</think>\n\n{\"a\": 1}"));
+        CHECK(sm(jot, "Line 1\nLine 2\t</think>\r\n\t{\"nested\": {\"x\": [1, true, null]}}"));
+        CHECK(sm(jot, "</think>{\"a\": true}"));
+        CHECK(!sm(jot, "{\"a\": 1}"));
+        CHECK(!sm(jot, "Thinking.\n</think>\nnot json"));
+        CHECK(!sm(jot, "Thinking.\n</think>\n{\"a\": 1} extra"));
+        CHECK(!sm(jot, "Thinking.\n</think>\n[1, 2]"));
+
+        auto jst = schema_g(R"({"type":"object","properties":{"reasoning":{"type":"string"},"ws":{"type":"string"},"json-root":{"type":"boolean"},"n":{"type":"integer"}},"required":["reasoning","n"],"additionalProperties":false})", to);
+        CHECK(sm(jst, "Plan.\n</think>\n\n{\"reasoning\": \"ok\", \"n\": 7, \"ws\": \"x\", \"json-root\": true}"));
+        CHECK(!sm(jst, "{\"reasoning\": \"ok\", \"n\": 7}"));
+        CHECK(!sm(jst, "Plan.\n</think>\n{\"reasoning\": \"ok\", \"n\": \"bad\"}"));
+
+        // Nested $ref / $defs + anyOf + enum + array root with thinking_forced_open
+        auto jref = schema_g(R"({
+            "$defs": {"node": {"type": "object", "properties": {"kind": {"enum": ["a", "b"]}, "val": {"anyOf": [{"type": "integer"}, {"type": "null"}]}}, "required": ["kind", "val"], "additionalProperties": false}},
+            "type": "array",
+            "items": {"$ref": "#/$defs/node"}
+        })", to);
+        CHECK(sm(jref, "Checking items.\n</think>\n[{\"kind\": \"a\", \"val\": 42}, {\"kind\": \"b\", \"val\": null}]"));
+        CHECK(!sm(jref, "[{\"kind\": \"a\", \"val\": 42}]"));
+        CHECK(!sm(jref, "Checking items.\n</think>\n[{\"kind\": \"c\", \"val\": 42}]"));
+
+        // compact = true forbids whitespace inside JSON while still allowing whitespace between </think> and JSON
+        SchemaOptions cto;
+        cto.thinking_forced_open = true;
+        cto.compact = true;
+        auto jcomp = Grammar::parse(json_object_grammar(cto));
+        CHECK(sm(jcomp, "Thought.\n</think>\n\n{\"k\":1}"));
+        CHECK(!sm(jcomp, "Thought.\n</think>\n\n{\"k\": 1}"));
+
+        // Custom think_end tag and empty think_end fallback
+        SchemaOptions cust;
+        cust.thinking_forced_open = true;
+        cust.think_end = "</thought>";
+        auto jcust = Grammar::parse(json_object_grammar(cust));
+        CHECK(sm(jcust, "Step.\n</thought>\n{\"ok\": true}"));
+        CHECK(!sm(jcust, "Step.\n</think>\n{\"ok\": true}"));
+
+        SchemaOptions empty_tag;
+        empty_tag.thinking_forced_open = true;
+        empty_tag.think_end = "";
+        auto jempty = Grammar::parse(json_object_grammar(empty_tag));
+        CHECK(sm(jempty, "{\"plain\": 1}"));
+        CHECK(!sm(jempty, "Step.\n</think>\n{\"plain\": 1}"));
+    }
 }
 
 static void test_tools() {

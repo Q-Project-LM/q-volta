@@ -172,7 +172,7 @@ __global__ void __launch_bounds__(128, 1) gdn_seq_kernel(GdnSeqArgs a) {
             ks[b][tid] = rkA * rsqrtf(sum4(red[b][2]) + 1e-6f);
         }
         const float r = rsqrtf(oss / DV + a.eps);
-        const float y = (o * r) * nw * silu(c0.z);
+        const float y = (o * r) * nw * (a.sigmoid_gate ? 1.f / (1.f + expf(-c0.z)) : silu(c0.z));
         const size_t oi = (size_t)t * HD + h * DV + tid;
         if (a.out_f) a.out_f[oi] = y;
         if (a.out_h) a.out_h[oi] = __float2half(fminf(fmaxf(y, -65504.f), 65504.f));

@@ -1,4 +1,5 @@
 #include "sampling/sampler.h"
+#include "qv/spec_sampling.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,29 +39,19 @@ void Sampler::apply_penalties(std::vector<float>& lg) const {
 // Simplified matching (direct suffix comparison, match length capped at 64; sequence breakers act on single tokens).
 void Sampler::apply_dry(std::vector<float>& lg) const {
     if (p_.dry_multiplier <= 0 || p_.dry_base < 1.0f || hist_.size() < 2) return;
-    size_t n = hist_.size();
-    size_t win = p_.dry_penalty_last_n < 0 ? n : std::min<size_t>(n, (size_t)p_.dry_penalty_last_n);
-    size_t beg = n - win;
-    std::vector<int> br;
-    for (auto& s : p_.dry_breaker_tokens) if (!s.empty()) br.push_back(s[0]);
-    auto is_br = [&](int t) { return std::find(br.begin(), br.end(), t) != br.end(); };
-    // the matched suffix must not contain a breaker: find the last breaker in the window (the last token itself is excluded from the check)
-    size_t start = beg;
-    for (size_t i = n - 1; i-- > beg;) if (is_br(hist_[i])) { start = i + 1; break; }
-    if (is_br(hist_[n - 1])) return;
-    std::unordered_map<int, int> best;
-    const int kMax = 64;
-    for (size_t i = beg + 1; i < n; ++i) {
-        // would hist_[i] follow the suffix ending at n-1? compare hist_[i-1-k] with hist_[n-1-k]
-        int len = 0;
-        while (len < kMax && i >= beg + 1 + (size_t)len && n - 1 >= (size_t)len + start && hist_[i - 1 - len] == hist_[n - 1 - len] && i - 1 - len >= beg) ++len;
-        if (len >= p_.dry_allowed_length && !is_br(hist_[i])) {
-            int& b = best[hist_[i]];
-            b = std::max(b, len);
-        }
+    std::vector<int> br_fallback;
+    const std::vector<int>& br = !p_.dry_breaker_ids.empty() ? p_.dry_breaker_ids : [&]() -> const std::vector<int>& {
+        br_fallback.reserve(p_.dry_breaker_tokens.size());
+        for (auto& s : p_.dry_breaker_tokens) if (!s.empty()) br_fallback.push_back(s[0]);
+        return br_fallback;
+    }();
+    std::vector<std::pair<int, float>> deltas;
+    qv::compute_dry_penalties(hist_.data(), hist_.size(),
+                              p_.dry_multiplier, p_.dry_base, p_.dry_allowed_length, p_.dry_penalty_last_n,
+                              br, deltas);
+    for (const auto& [t, d] : deltas) {
+        if (t >= 0 && t < (int)lg.size()) lg[t] += d;
     }
-    for (auto& [t, len] : best)
-        if (t >= 0 && t < (int)lg.size()) lg[t] -= p_.dry_multiplier * std::pow(p_.dry_base, (float)(len - p_.dry_allowed_length));
 }
 
 void Sampler::sort_desc() {

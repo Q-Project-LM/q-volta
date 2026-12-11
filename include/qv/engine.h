@@ -21,8 +21,12 @@ struct EngineOptions {
     bool mtp = false;          // load the MTP head and use it for exact speculative greedy decoding (CPU and CUDA backends)
     std::string mtp_file;      // Inkling CUDA backend: sidecar container with the MTP (DSpark) drafter (tools/convert_inkling_mtp.py); mtp_depth 1..7 drafts
     int mtp_depth = 1;         // CUDA backend: drafts per verify cycle (1..3); verify processes depth+1 tokens
-    int kv_mode = 0;           // CUDA backend KV cache: 0 = fp32 (default), 1 = int4 (64-token blocks + fp16 window, attention/kv4.h), 2 = fp16
+    int kv_mode = 0;           // CUDA backend KV cache: 0 = fp32 (Qwen4: fp16), 1 = int4, 2 = fp16, 3 = int8 (Qwen4), 4 = int8_4 (Qwen4: K=int8, V=int4)
     int kv4_kmode = 0;         // int4 K quantization: 0 = per-channel (KIVI), 1 = per-token groups of 64 channels
+    int64_t weight_vram_mb = -1;  // Qwen4 CUDA: max VRAM MiB for weights (-1 = unset / env QV_QWEN4_WEIGHT_VRAM_MIB)
+    int ngram_preload = -1;       // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_PRELOAD (default auto), 0 = off, 1 = force preload, 2 = auto (preload if MemAvailable >= size + 1024 MiB)
+    int ngram_mlock = -1;         // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_MLOCK (default ON when n-gram is preloaded), 0 = off, 1 = on
+    std::vector<uint32_t> logit_ban_mask;  // Qwen4 CUDA: optional static bitmask ((vocab+31)/32 words; bit=1 -> -INF logit)
     // CUDA backend, eval only: if set, prefill() computes the logits of EVERY row and calls this with (position, vocab logits)
     std::function<void(int, const float*)> row_logits;
     bool dump_hidden = false;  // record residual stream after embed + each layer (debug / golden tests)
@@ -55,6 +59,7 @@ class Engine {
     virtual void decode_greedy(int first, int start_pos, int n, std::vector<int>& out, bool use_graph) = 0;
     // Lossless speculative sampling of n tokens (temperature > 0).
     virtual bool has_speculative_decode() const { return false; }
+    virtual bool has_speculative_dry() const { return false; }
     virtual void decode_speculative(int first, int start_pos, int n, const SpecSamplingParams& sp, std::vector<int>& out) {
         (void)first; (void)start_pos; (void)n; (void)sp; (void)out;
         throw std::runtime_error("this engine does not support speculative sampling");

@@ -80,6 +80,8 @@ struct ParseParams {
     bool parse_tool_calls = true;       // false: tool markup stays in content
     bool partial = false;               // streaming: input may end anywhere; never retracts previously returned text
     bool flush = false;                 // with partial: the input is complete (end of stream) -> no hold-back, still raw (prefix-stable) arguments
+    bool think_end_by_token = false;    // true: only treat think_end at think_end_pos (real special token) as closing reasoning
+    size_t think_end_pos = std::string_view::npos;  // byte offset of real think_end special token in `text`
     std::string think_start = "<think>", think_end = "</think>";
     const jd::Value* tools = nullptr;   // tool definitions: used to type XML parameter values (string vs JSON)
 };

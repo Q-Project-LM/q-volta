@@ -59,6 +59,7 @@ struct SamplingParams {
     int dry_penalty_last_n = 64;    // 0 = disabled, -1 = whole context
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};
     std::vector<std::vector<int>> dry_breaker_tokens;  // tokenised sequence breakers (first token is what matters)
+    std::vector<int> dry_breaker_ids;                  // sorted, deduplicated expanded breaker token ids
     int mirostat = 0;               // 0 off, 1 v1, 2 v2
     float mirostat_tau = 5.0f;
     float mirostat_eta = 0.1f;
@@ -68,20 +69,23 @@ struct SamplingParams {
     std::vector<std::string> samplers = {"penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"};
 
     bool greedy() const { return temperature <= 0.0f && mirostat == 0; }
-    bool has_penalties() const { return presence_penalty != 0 || frequency_penalty != 0 || repeat_penalty != 1.0f || dry_multiplier > 0; }
+    bool has_non_dry_penalties() const { return presence_penalty != 0 || frequency_penalty != 0 || repeat_penalty != 1.0f; }
+    bool has_penalties() const { return has_non_dry_penalties() || dry_multiplier > 0; }
     // True when the engine's own argmax() gives the answer (no host logits needed).
     bool engine_argmax_ok() const { return greedy() && !has_penalties() && logit_bias.empty(); }
     // True when Engine::decode_speculative matches Sampler's filter & temperature chain.
-    bool speculative_ok() const {
-        if (mirostat != 0 || has_penalties() || !logit_bias.empty()) return false;
+    bool speculative_ok(bool allow_dry = false) const {
+        if (mirostat != 0 || has_non_dry_penalties() || !logit_bias.empty()) return false;
+        if (dry_multiplier > 0.0f && (!allow_dry || greedy())) return false;
         if (typical_p < 1.0f || top_n_sigma > 0.0f || xtc_probability > 0.0f || dynatemp_range > 0.0f) return false;
         int prev_stage = -1;
         for (const auto& s : samplers) {
             int stage = -1;
-            if (s == "top_k" && top_k > 0) stage = 0;
-            else if (s == "top_p" && top_p < 1.0f) stage = 1;
-            else if (s == "min_p" && min_p > 0.0f) stage = 2;
-            else if (s == "temperature") stage = 3;
+            if (s == "dry" && dry_multiplier > 0.0f) stage = 0;
+            else if (s == "top_k" && top_k > 0) stage = 1;
+            else if (s == "top_p" && top_p < 1.0f) stage = 2;
+            else if (s == "min_p" && min_p > 0.0f) stage = 3;
+            else if (s == "temperature") stage = 4;
             if (stage >= 0) {
                 if (stage < prev_stage) return false;
                 prev_stage = stage;

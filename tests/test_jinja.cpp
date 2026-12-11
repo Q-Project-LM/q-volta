@@ -229,6 +229,53 @@ static void test_parse() {
         chat::extract_reasoning("<think>x</think>y", p, r, c);
         CHECK_EQ(r, "x"); CHECK_EQ(c, "<think>x</think>y");
         CHECK(chat::reasoning_format_from_name("auto") == chat::ReasoningFormat::Deepseek);
+
+        // Token-gated think_end: literal "</think>" inside reasoning must never close the block prematurely.
+        std::string cited = "Explain why <think> and </think> split blocks.\n</think>\n\nFinal answer.";
+        const size_t real_pos = cited.rfind("</think>");
+        auto pt = pp(ToolFormat::Generic, true);
+        pt.think_end_by_token = true;
+        pt.think_end_pos = std::string::npos;
+        chat::extract_reasoning(cited.substr(0, real_pos), pt, r, c);
+        CHECK_EQ(r, "Explain why <think> and </think> split blocks.");
+        CHECK_EQ(c, "");
+        pt.think_end_pos = real_pos;
+        chat::extract_reasoning(cited, pt, r, c);
+        CHECK_EQ(r, "Explain why <think> and </think> split blocks.");
+        CHECK_EQ(c, "Final answer.");
+        // Streaming partial + flush parity with think_end_by_token
+        {
+            chat::Message prev, acc;
+            int viol = 0;
+            for (size_t n = 1; n <= cited.size(); ++n) {
+                chat::ParseParams q = pt;
+                q.partial = true;
+                q.think_end_pos = (n >= real_pos + 8) ? real_pos : std::string::npos;
+                chat::Message cur = chat::parse_output(std::string_view(cited).substr(0, n), q);
+                if (cur.content.compare(0, prev.content.size(), prev.content) != 0 ||
+                    cur.reasoning_content.compare(0, prev.reasoning_content.size(), prev.reasoning_content) != 0) ++viol;
+                chat::Delta dl = chat::diff_messages(prev, cur);
+                acc.content += dl.content;
+                acc.reasoning_content += dl.reasoning;
+                prev = cur;
+            }
+            chat::ParseParams q = pt; q.partial = true; q.flush = true; q.think_end_pos = real_pos;
+            chat::Message cur = chat::parse_output(cited, q);
+            chat::Delta dl = chat::diff_messages(prev, cur);
+            acc.content += dl.content; acc.reasoning_content += dl.reasoning;
+            CHECK_EQ(viol, 0);
+            CHECK_EQ(acc.reasoning_content, "Explain why <think> and </think> split blocks.");
+            CHECK_EQ(acc.content, "Final answer.");
+        }
+        // Immediate </think> at position 0 (empty reasoning, rest is content)
+        {
+            auto pz = pp(ToolFormat::Generic, true);
+            pz.think_end_by_token = true;
+            pz.think_end_pos = 0;
+            chat::extract_reasoning("</think>Hello!", pz, r, c);
+            CHECK_EQ(r, "");
+            CHECK_EQ(c, "Hello!");
+        }
     }
     // ---- Hermes
     {

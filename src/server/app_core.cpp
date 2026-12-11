@@ -2,7 +2,10 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +17,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include "qv/asian_ban.h"
 #include "server/app.h"
 #include "server/mock_engine.h"
 
@@ -65,7 +69,36 @@ void App::set_sequences(bool multi) {
     slot_cached_.assign(multi_seq ? n_slots : 1, std::vector<int>());
     slot_ckpts_.assign(multi_seq ? n_slots : 1, {});
     slot_cacheable_.assign(multi_seq ? n_slots : 1, 0);
+    clear_all_ckpts();
+}
+
+void App::sync_l1_stats(int sq) {
+    size_t bytes = 0, cnt = 0;
+    if (sq >= 0 && (size_t)sq < slot_ckpts_.size()) {
+        for (const auto& pt : slot_ckpts_[sq]) bytes += pt.bytes();
+        cnt = slot_ckpts_[sq].size();
+    }
+    std::lock_guard<std::mutex> lk(l1_stat_mu_);
+    if (sq >= 0 && (size_t)sq < slot_l1_bytes_.size()) {
+        slot_l1_bytes_[sq] = bytes;
+        slot_l1_count_[sq] = cnt;
+    }
+}
+
+void App::clear_all_ckpts() {
+    for (auto& v : slot_ckpts_) v.clear();
     parked_pool_.clear();
+    std::lock_guard<std::mutex> lk(l1_stat_mu_);
+    slot_l1_bytes_.assign(slot_ckpts_.size(), 0);
+    slot_l1_count_.assign(slot_ckpts_.size(), 0);
+}
+
+std::pair<size_t, size_t> App::l1_stats() const {
+    std::lock_guard<std::mutex> lk(l1_stat_mu_);
+    size_t bytes = 0, cnt = 0;
+    for (size_t b : slot_l1_bytes_) bytes += b;
+    for (size_t c : slot_l1_count_) cnt += c;
+    return {bytes, cnt};
 }
 
 Value App::model_json() const {
@@ -390,6 +423,7 @@ void App::handle_slot_action(const http::Request& req, http::Conn& c, int id) {
         { EngTurn tn(*this, id); eng->reset(); }
         cached_.clear();
         ckpts_of(id).clear();
+        sync_l1_stats(seq_of(id));
         slot_cacheable_[seq_of(id)] = 0;
         if (!multi_seq) parked_pool_.clear();
         r.set("n_erased", n);
@@ -425,6 +459,7 @@ void App::handle_slot_action(const http::Request& req, http::Conn& c, int id) {
         { EngTurn tn(*this, id); eng->reset(); }
         cached_.clear();
         ckpts_of(id).clear();
+        sync_l1_stats(seq_of(id));
         for (size_t off = 0; off < toks.size(); off += chunk) {
             int k = (int)std::min<size_t>(chunk, toks.size() - off);
             { EngTurn tn(*this, id); eng->prefill(toks.data() + off, k, (int)off); }
@@ -677,9 +712,8 @@ void App::ensure_engine() {
     eng = reload_engine();
     eng->sync();
     for (auto& c : slot_cached_) c.clear();
-    for (auto& v : slot_ckpts_) v.clear();
     for (auto& b : slot_cacheable_) b = 0;
-    parked_pool_.clear();
+    clear_all_ckpts();
     sleeping = false;
     std::fprintf(stderr, "[qv_server] model reloaded in %.1fs\n", std::chrono::duration<double>(Clock::now() - t0).count());
 }
@@ -705,9 +739,8 @@ void App::start_sleep_watcher() {
                     std::fprintf(stderr, "[qv_server] server is entering sleeping state (idle for %d s): model unloaded\n", o.sleep_idle_seconds);
                     eng.reset();
                     for (auto& c : slot_cached_) c.clear();
-                    for (auto& v : slot_ckpts_) v.clear();
                     for (auto& b : slot_cacheable_) b = 0;
-                    parked_pool_.clear();
+                    clear_all_ckpts();
                     sleeping = true;
                 }
             }
@@ -740,11 +773,11 @@ void App::unload_model() {
         std::lock_guard<std::mutex> lk(gm_);
         vocab_.reset();
         matchers_.clear();
+        dry_breaker_cache_.clear();
     }
     for (auto& c : slot_cached_) c.clear();
-    for (auto& v : slot_ckpts_) v.clear();
     for (auto& b : slot_cacheable_) b = 0;
-    parked_pool_.clear();
+    clear_all_ckpts();
     tok = Tokenizer();
     model_id.clear();
     model_template.clear();
@@ -893,6 +926,9 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         eo.n_seq = multi_seq ? n_slots : 1;
         eo.kv_mode = o.kv_mode;
         eo.kv4_kmode = o.kv4_kmode;
+        eo.weight_vram_mb = o.weight_vram_mb;
+        eo.ngram_preload = o.ngram_preload;
+        eo.ngram_mlock = o.ngram_mlock;
         eo.mtp = o.mtp;
         eo.mtp_file = o.mtp_file;
         eo.mtp_depth = o.mtp_depth;
@@ -913,6 +949,35 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
             } else {
                 if (mo.model.empty()) throw std::runtime_error("no model: pass -m MODEL (or set LLAMA_ARG_MODEL)");
                 qv::ModelFile mf = qv::ModelFile::open(stem);
+                bool want_no_asian_tokens = false;
+                if (mo.qwen4_no_asian_tokens >= 0) {
+                    want_no_asian_tokens = mo.qwen4_no_asian_tokens != 0;
+                } else if (const char* ev = std::getenv("QV_QWEN4_NO_ASIAN_TOKENS"); ev && *ev) {
+                    std::string sv(ev);
+                    for (char& ch : sv) ch = (char)std::tolower((unsigned char)ch);
+                    want_no_asian_tokens = (sv == "1" || sv == "true" || sv == "on" || sv == "yes" || sv == "enabled");
+                }
+                eo.logit_ban_mask.clear();
+                if (want_no_asian_tokens) {
+                    if (mf.cfg.arch == "qwen4_moe") {
+                        const size_t words = (size_t(mf.cfg.vocab) + 31) / 32;
+                        eo.logit_ban_mask.assign(words, 0u);
+                        const int limit = std::min(tok.vocab_size(), mf.cfg.vocab);
+                        int banned = 0;
+                        for (int id = 0; id < limit; ++id) {
+                            if (tok.is_added(id)) continue;
+                            if (qv::token_has_asian_script_utf8(tok.token_bytes(id))) {
+                                eo.logit_ban_mask[size_t(id) >> 5] |= (1u << (id & 31));
+                                ++banned;
+                            }
+                        }
+                        std::fprintf(stderr, "[qv_server] Qwen4 Asian-script token ban enabled: %d / %d tokens masked (GPU bitmask)\n",
+                                     banned, mf.cfg.vocab);
+                    } else {
+                        std::fprintf(stderr, "warning: --qwen4-no-asian-tokens is specific to Qwen4 models and ignored for arch '%s'\n",
+                                     mf.cfg.arch.c_str());
+                    }
+                }
                 if (eo.mtp && mf.cfg.arch == "inkling2_loop") {
                     std::string base = stem.size() > 3 && stem.compare(stem.size() - 3, 3, ".qv") == 0 ? stem.substr(0, stem.size() - 3) : stem;
                     auto ex = [](const std::string& f) { return std::ifstream(f).good(); };
@@ -954,6 +1019,39 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         // Inkling is sampled at temperature 1.0 (its recommended setting; colder sampling loops more, docs/LOOPS.md). This replaces the
         // llama.cpp default of 0.8 unless --temp / a preset sets it or the model ships a generation_config temperature.
         if (arch == "inkling2_loop" && !o.given.count("temp") && embedded_applied.find("temp=") == std::string::npos) o.temp = 1.0f;
+        if (arch == "qwen4_moe") {
+            std::string applied;
+            auto add_def = [&](const char* k, const char* v) {
+                applied += std::string(applied.empty() ? "" : ", ") + k + "=" + v;
+            };
+            if (!o.given.count("temp") && embedded_applied.find("temp=") == std::string::npos) {
+                o.temp = 1.0f;
+                add_def("temp", "1.0");
+            }
+            if (o.mtp && !o.given.count("mtp-grammar") && !o.given.count("no-mtp-grammar")) {
+                o.mtp_grammar = true;
+                add_def("mtp-grammar", "true");
+            }
+            if (!o.given.count("dry-multiplier")) {
+                o.dry_multiplier = 0.8f;
+                add_def("dry-multiplier", "0.8");
+            }
+            if (!o.given.count("dry-base")) {
+                o.dry_base = 1.75f;
+                add_def("dry-base", "1.75");
+            }
+            if (!o.given.count("dry-allowed-length")) {
+                o.dry_allowed_length = 4;
+                add_def("dry-allowed-length", "4");
+            }
+            if (!o.given.count("dry-penalty-last-n")) {
+                o.dry_penalty_last_n = 256;
+                add_def("dry-penalty-last-n", "256");
+            }
+            if (!applied.empty() && !o.log_disable) {
+                std::fprintf(stderr, "[qv_server] applied Qwen4 defaults: %s\n", applied.c_str());
+            }
+        }
         // ---- vision sidecar (Inkling image input)
         std::unique_ptr<vision::Encoder> new_venc;
         std::string vf = o.vision_file;
@@ -997,6 +1095,12 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
             vsrc.local_root = o.image_root.empty() ? "" : std::filesystem::absolute(o.image_root, ec).string();
         }
         active_preset_id = forced_id;
+        if (!o.log_disable && o.reasoning != 0 && o.reasoning_budget > 0 && o.n_predict > 0 && o.reasoning_budget >= o.n_predict) {
+            std::fprintf(stderr,
+                         "[qv_server] warning: config reasoning-budget (%d) >= default-max-tokens (%d); "
+                         "generation will stop at max_tokens and may truncate before content\n",
+                         o.reasoning_budget, o.n_predict);
+        }
     } catch (...) {
         unload_model();
         throw;

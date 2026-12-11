@@ -24,7 +24,9 @@ public:
                    std::span<const Qwen4NgramHead> heads);
 
     size_t head_count() const { return heads_.size(); }
+    std::span<const int32_t> state() const { return previous_; }
     void reset();
+    void restore(std::span<const int32_t> previous);
     void append(int32_t token, std::span<int64_t> rows);
 
 private:
@@ -44,11 +46,25 @@ struct Qwen4NgramRow {
     int group;
 };
 
+enum class Qwen4NgramPreload {
+    Off,    // lazy mmap + MADV_RANDOM + coalesced MADV_WILLNEED (no mlock)
+    Force,  // unconditional sequential page-cache warmup (+ optional mlock; no MADV_RANDOM/MADV_WILLNEED)
+    Auto,   // sequential page-cache warmup when MemAvailable >= size + 1024 MiB, else fall back to Off
+};
+
 class Qwen4NgramTable {
 public:
-    explicit Qwen4NgramTable(const std::string& path);
+    explicit Qwen4NgramTable(const std::string& path,
+                             Qwen4NgramPreload preload = Qwen4NgramPreload::Auto,
+                             bool mlock = true);
+    ~Qwen4NgramTable();
+    Qwen4NgramTable(const Qwen4NgramTable&) = delete;
+    Qwen4NgramTable& operator=(const Qwen4NgramTable&) = delete;
     Qwen4NgramIndex make_index() const;
     int row_width() const { return file_.cfg.ngram.row_width; }
+    bool preloaded() const { return preloaded_; }
+    bool mlocked() const { return mlocked_; }
+    void prefetch_rows(std::span<const int64_t> rows) const;
     Qwen4NgramRow row(int64_t id) const;
 
 private:
@@ -60,6 +76,10 @@ private:
     ModelFile file_;
     std::vector<Chunk> chunks_;
     std::string_view bytes_;
+    bool preloaded_ = false;
+    bool mlocked_ = false;
+    void* mlock_addr_ = nullptr;
+    size_t mlock_len_ = 0;
 };
 
 } // namespace qv

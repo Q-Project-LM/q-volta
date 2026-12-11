@@ -220,14 +220,26 @@ void extract_reasoning(std::string_view text, const ParseParams& p, std::string&
     content.clear();
     if (p.reasoning == ReasoningFormat::None) { content = std::string(text); return; }
     std::string_view rest = text;
+    size_t rest_off = 0;
     bool in_think = p.thinking_forced_open;
     if (!in_think) {
         std::string_view t = ltrim(text);
-        if (starts_with(t, p.think_start)) { in_think = true; rest = t.substr(p.think_start.size()); }
-        else if (p.partial && !p.flush && t.size() < p.think_start.size() && starts_with(p.think_start, t)) return;  // may become <think>
+        if (starts_with(t, p.think_start)) {
+            in_think = true;
+            rest_off = size_t(t.data() - text.data()) + p.think_start.size();
+            rest = t.substr(p.think_start.size());
+        } else if (p.partial && !p.flush && t.size() < p.think_start.size() && starts_with(p.think_start, t)) return;  // may become <think>
         else { content = std::string(text); return; }
     }
-    size_t f = rest.find(p.think_end);
+    size_t f = std::string_view::npos;
+    if (p.think_end_by_token) {
+        if (p.think_end_pos != std::string_view::npos && p.think_end_pos >= rest_off &&
+            (p.think_end_pos - rest_off) + p.think_end.size() <= rest.size()) {
+            f = p.think_end_pos - rest_off;
+        }
+    } else {
+        f = rest.find(p.think_end);
+    }
     std::string_view r, c;
     bool closed = f != std::string_view::npos;
     if (closed) { r = rest.substr(0, f); c = ltrim(rest.substr(f + p.think_end.size())); }

@@ -74,7 +74,7 @@ struct Task {
     ToolFormat tool_fmt = ToolFormat::Generic;
     Value json_schema, response_fields, logit_bias_echo, stop_echo;
     // chat
-    bool include_usage = false, thinking_open = false;
+    bool include_usage = false, thinking_open = false, think_end_by_token = false;
     std::string reasoning_format = "none";  // none | deepseek | deepseek-legacy (resolved)
     std::string think_start = "<think>", think_end = "</think>";
     int reasoning_budget = -1;  // --reasoning-budget N (N > 0): after N reasoning tokens the thinking block is closed by the server
@@ -105,6 +105,7 @@ struct GenResult {
     std::string stop_type = "none", stopping_word;  // none | eos | word | limit
     bool truncated = false, aborted = false, has_new_line = false;
     int n_prompt = 0, n_cache = 0, n_prompt_eval = 0, n_decoded = 0, tokens_cached = 0, id_slot = 0;
+    size_t think_end_pos = std::string::npos;
     double prompt_ms = 0, predicted_ms = 0;
 };
 
@@ -114,6 +115,7 @@ struct Chunk {
     std::vector<TokProb> probs;
     int n_decoded = 0;
     int n_cache = 0, n_prompt_eval = 0;     // timing snapshot (timings_per_token)
+    size_t think_end_pos = std::string::npos;
     double prompt_ms = 0, predicted_ms = 0;
 };
 
@@ -255,6 +257,12 @@ class App {
     std::vector<std::vector<PromptCheckpoint>> slot_ckpts_;
     std::vector<char> slot_cacheable_;  // per sequence: whether current VRAM context is eligible for L2 parking
     ParkedCheckpointPool parked_pool_;  // L2 host-RAM parked context pool (LRU, RAM-capped)
+    mutable std::mutex l1_stat_mu_;
+    std::vector<size_t> slot_l1_bytes_;
+    std::vector<size_t> slot_l1_count_;
+    void sync_l1_stats(int sq);
+    void clear_all_ckpts();
+    std::pair<size_t, size_t> l1_stats() const;
     int seq_of(int sid) const { return multi_seq ? sid : 0; }
     std::vector<int>& cached_of(int sid) { return slot_cached_[seq_of(sid)]; }
     std::vector<PromptCheckpoint>& ckpts_of(int sid) { return slot_ckpts_[seq_of(sid)]; }
@@ -293,9 +301,11 @@ class App {
     std::string template_prefix_json(const Value&);
     void finalize_constraints(Task& t);  // json_schema / response_format -> GBNF (validated)
     std::shared_ptr<grammar::Matcher> get_matcher(const std::string& gbnf);
+    std::vector<int> resolve_dry_breakers(const std::vector<std::string>& breakers);
     std::mutex gm_;
     std::shared_ptr<const grammar::VocabIndex> vocab_;
     std::map<std::string, std::shared_ptr<grammar::Matcher>> matchers_;
+    std::map<std::vector<std::string>, std::vector<int>> dry_breaker_cache_;
 
     // ---- generation
     long lease_acquire(const std::function<bool()>& alive);  // exclusive FIFO lease (waits for all slots to go idle); -1 if the client left while waiting

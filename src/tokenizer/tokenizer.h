@@ -25,6 +25,7 @@ class Tokenizer {
     int token_id(const std::string& token_text) const;  // exact vocab / added-token lookup, -1 if absent
     int vocab_size() const { return (int)id_bytes_.size(); }  // max id + 1 (incl. added tokens)
     bool is_added(int id) const { return id >= 0 && id < (int)is_added_.size() && is_added_[id]; }
+    const std::vector<std::pair<std::string, int>>& added_tokens() const { return added_; }
 
     // Incremental detokenizer for streaming: bytes of tokens are buffered until they form complete UTF-8
     // sequences; invalid bytes become U+FFFD (maximal-subpart rule, like Python's errors="replace").

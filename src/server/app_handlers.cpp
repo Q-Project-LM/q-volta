@@ -26,6 +26,7 @@ chat::ParseParams parse_params_of(const Task& t) {
     p.format = t.tool_fmt;
     p.reasoning = t.reasoning_format == "none" ? chat::ReasoningFormat::None : t.reasoning_format == "deepseek-legacy" ? chat::ReasoningFormat::DeepseekLegacy : chat::ReasoningFormat::Deepseek;
     p.thinking_forced_open = t.thinking_open;
+    p.think_end_by_token = t.think_end_by_token;
     p.parse_tool_calls = t.parse_tools;
     p.think_start = t.think_start;
     p.think_end = t.think_end;
@@ -266,7 +267,7 @@ void App::handle_completion(const http::Request& req, http::Conn& c, Kind kind, 
                 if (chat) {
                     if (first) { first = false; if (!sse(role_chunk())) return false; }
                     acc += ck.text;
-                    chat::ParseParams q = pp; q.partial = true;
+                    chat::ParseParams q = pp; q.partial = true; q.think_end_pos = ck.think_end_pos;
                     chat::Message cur = chat::parse_output(acc, q);
                     chat::Delta dl = chat::diff_messages(prev_msg, cur);
                     prev_msg = std::move(cur);
@@ -324,7 +325,7 @@ void App::handle_completion(const http::Request& req, http::Conn& c, Kind kind, 
             if (chat && first) { first = false; sse(role_chunk()); }
             cur_timings.reset();
             if (chat) {  // release text held back by the parser
-                chat::ParseParams q = pp; q.partial = true; q.flush = true;
+                chat::ParseParams q = pp; q.partial = true; q.flush = true; q.think_end_pos = r.think_end_pos;
                 chat::Message cur = chat::parse_output(acc, q);
                 chat::Delta dl = chat::diff_messages(prev_msg, cur);
                 prev_msg = std::move(cur);
@@ -397,7 +398,9 @@ void App::handle_completion(const http::Request& req, http::Conn& c, Kind kind, 
             tot_dec += r.n_decoded;
             Value ch = Value::object();
             if (chat) {
-                chat::Message pm = chat::parse_output(r.content, parse_params_of(t));
+                chat::ParseParams q = parse_params_of(t);
+                q.think_end_pos = r.think_end_pos;
+                chat::Message pm = chat::parse_output(r.content, q);
                 Value m = chat::message_to_json(pm, true);
                 if (pm.content.empty() && !pm.tool_calls.empty()) m.set("content", std::string());  // llama-server: "" (not null) next to tool_calls
                 ch.set("finish_reason", !pm.tool_calls.empty() ? "tool_calls" : finish_reason_of(r));

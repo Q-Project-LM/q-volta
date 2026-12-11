@@ -1461,6 +1461,9 @@ class CudaEngine final : public Engine {
         const int conv_C = 2 * c.lin_k_heads * c.lin_k_dim + c.lin_v_heads * c.lin_v_dim;
         conv_bytes_ = (size_t)n_gdn_ * conv_C * 3 * 4;
         gdn_bytes_ = (size_t)n_gdn_ * c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4;
+        if (opt_.kv_mode == 3 || opt_.kv_mode == 4) {
+            std::fprintf(stderr, "warning: --kv int8/int8_4 is only implemented for Qwen4; falling back to fp16 KV cache\n");
+        }
         seqs_.assign(opt_.n_seq, SeqSt());
         for (int sq = 0; sq < opt_.n_seq; ++sq) {  // per-sequence state
             kv4_.clear();
@@ -1470,7 +1473,7 @@ class CudaEngine final : public Engine {
             const int n_kv_layers = n_attn_ + (opt_.mtp ? 1 : 0);
             if (kv4_on_) {
                 if (c.head_dim != KV4_D || c.n_kv_heads * 6 != c.n_heads) throw std::runtime_error("int4/fp16 KV needs head_dim 256, 6 q heads per kv head");
-                const bool exact = opt_.kv_mode == 2;  // fp16 KV: full-length fp16 ring, no quantization
+                const bool exact = (opt_.kv_mode == 2 || opt_.kv_mode == 3 || opt_.kv_mode == 4);  // fp16 KV (also fallback for Qwen4-only int8/int8_4)
                 const int nblk = exact ? 1 : (opt_.max_ctx + KV4_BLK - 1) / KV4_BLK;
                 const int ring_n = exact ? opt_.max_ctx : KV4_RING;
                 kv4_blocks_ = dalloc<uint8_t>((size_t)n_kv_layers * c.n_kv_heads * nblk * KV4_REC_BYTES);

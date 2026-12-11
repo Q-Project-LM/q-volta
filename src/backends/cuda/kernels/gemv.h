@@ -10,6 +10,25 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
 // Two independent vectors using the same matrix and projection arithmetic per vector.
 void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
                  const float* x1, const float* sum1, float* y1, cudaStream_t stream);
+
+// Two independent matrices sharing the same T=2 input vectors (x0/sum0, x1/sum1).
+void gemv_q_pair_dual(const QMat& w0, const QMat& w1,
+                      const float* x0, const float* sum0, float* y0_a, float* y0_b,
+                      const float* x1, const float* sum1, float* y1_a, float* y1_b,
+                      cudaStream_t stream);
+// MoE single-token quantized GEMV across up to max_tasks experts in a single launch.
+// task_indices (optional): [max_tasks] task slots (< 0 skips); task_exp[t] < 0 skips.
+// task_mode == nullptr reads x0/sum0 -> y0; otherwise task_mode[t] == 1 routes to x1/sum1 -> y1.
+void gemv_q_moe_single(const QMat& W_base, const int* task_indices, const int* task_exp, const int* task_mode, int max_tasks,
+                       const float* x0, const float* sum0, float* y0,
+                       const float* x1, const float* sum1, float* y1,
+                       int x_stride_t, int sum_stride_t, cudaStream_t stream);
+// MoE dual-token (pair) quantized GEMV across up to max_tasks shared experts in a single launch.
+// task_indices[t] < 0 skips; task_exp[t] < 0 skips.
+void gemv_q_moe_pair(const QMat& W_base, const int* task_indices, const int* task_exp, int max_tasks,
+                     const float* x0, const float* sum0, float* y0,
+                     const float* x1, const float* sum1, float* y1,
+                     int x_stride_t, int sum_stride_t, cudaStream_t stream);
 void xsum32(const float* x, float* out, int K, cudaStream_t s);
 void gemv_f16(const DMat16& W, const float* x, float* y, cudaStream_t s);
 void gemv_f16_dual(const DMat16& A, const DMat16& B, const float* x, float* ya, float* yb, cudaStream_t s,

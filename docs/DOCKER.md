@@ -18,11 +18,11 @@ hf download q-project/Qwen3.8-27B-QVolta qwen38-27b-e1.qv --local-dir models
 
 # GPU image (Tesla V100 / sm_70 kernels; needs the NVIDIA container toolkit)
 docker build -t q-volta .
-docker run --rm --gpus all -p 8080:8080 -v $PWD/models:/models:ro q-volta
+docker run --rm --gpus all --ulimit memlock=-1 -p 8080:8080 -v $PWD/models:/models:ro q-volta
 
 # CPU-only image (no CUDA libraries)
 docker build -t q-volta:cpu --target cpu .
-docker run --rm -p 8080:8080 -v $PWD/models:/models:ro q-volta:cpu
+docker run --rm --ulimit memlock=-1 -p 8080:8080 -v $PWD/models:/models:ro q-volta:cpu
 
 # compose
 MODELS=./models docker compose up --build                 # GPU, port 8080

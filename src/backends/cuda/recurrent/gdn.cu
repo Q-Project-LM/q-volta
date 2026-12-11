@@ -54,17 +54,24 @@ void conv_step_multi(const float* in, const float* w, float* state, float* out, 
 
 __device__ __forceinline__ float softplus_t(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 
-// One block per value head, DV threads (one per value column). State layout [Hv][DK][DV] fp32.
-// nt > 1 (MTP verify): the nt token rows are processed back to back with the state held in registers (bit-identical to
-// nt separate launches: the state is fp32 either way); snap, if set, receives the state after tokens 0..nt-2.
-template <int DK, int DV>
-__global__ void __launch_bounds__(DV) gdn_step_kernel(GdnStepArgs a) {
+// One block per value head, DV * SLICES threads (each thread owns DK/SLICES rows of one column).
+// State layout [Hv][DK][DV] fp32. nt > 1 (MTP verify): nt token rows run back-to-back in registers;
+// snap, if set, receives the state after tokens 0..nt-2.
+template <int DK, int DV, int SLICES>
+__global__ void __launch_bounds__(DV * SLICES) gdn_step_kernel(GdnStepArgs a) {
+    static_assert(DK % SLICES == 0, "DK must divide evenly across SLICES");
+    constexpr int KS = DK / SLICES;
     __shared__ float qs[DK], ks[DK];
+    __shared__ float sh_kv[SLICES][DV], sh_o[SLICES][DV];
     __shared__ float red[32];
-    const int h = blockIdx.x, t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int slice = tid / DV;
+    const int t = tid - slice * DV;
+    const int k0 = slice * KS;
     const int kh = h / (a.n_v_heads / a.n_k_heads);
     float* S = a.state + (size_t)h * DK * DV + t;
-    float s[DK];
+    float s[KS];
     for (int tk = 0; tk < a.nt; ++tk) {
         const float* conv = a.conv_out + (size_t)tk * a.conv_stride;
         const float* qin = conv + kh * DK;
@@ -72,12 +79,12 @@ __global__ void __launch_bounds__(DV) gdn_step_kernel(GdnStepArgs a) {
         const float* vin = conv + 2 * a.n_k_heads * DK + h * DV;
 
         // l2-normalise q and k (eps inside the sqrt, like FLA), then scale q by 1/sqrt(DK)
-        float qv = (t < DK) ? qin[t] : 0.f, kv = (t < DK) ? kin[t] : 0.f;
+        float qv = (tid < DK) ? qin[tid] : 0.f, kv = (tid < DK) ? kin[tid] : 0.f;
         float qss = block_sum(qv * qv, red);
         float kss = block_sum(kv * kv, red);
-        if (t < DK) {
-            qs[t] = qv * rsqrtf(qss + 1e-6f) * rsqrtf((float)DK);
-            ks[t] = kv * rsqrtf(kss + 1e-6f);
+        if (tid < DK) {
+            qs[tid] = qv * rsqrtf(qss + 1e-6f) * rsqrtf((float)DK);
+            ks[tid] = kv * rsqrtf(kss + 1e-6f);
         }
         __syncthreads();
 
@@ -87,30 +94,47 @@ __global__ void __launch_bounds__(DV) gdn_step_kernel(GdnStepArgs a) {
 
         float kvmem = 0.f;
 #pragma unroll
-        for (int k = 0; k < DK; ++k) {
-            if (tk == 0) s[k] = S[k * DV];
+        for (int k = 0; k < KS; ++k) {
+            if (tk == 0) s[k] = S[(k0 + k) * DV];
             s[k] = s[k] * decay;
-            kvmem = fmaf(s[k], ks[k], kvmem);
+            kvmem = fmaf(s[k], ks[k0 + k], kvmem);
         }
-        const float delta = (vin[t] - kvmem) * beta;
+        sh_kv[slice][t] = kvmem;
+        __syncthreads();
+
+        float kv_tot = 0.f;
+#pragma unroll
+        for (int sl = 0; sl < SLICES; ++sl) kv_tot += sh_kv[sl][t];
+        const float delta = (vin[t] - kv_tot) * beta;
+
         float o = 0.f;
         const bool live = tk == a.nt - 1;
         float* sn = (a.snap && !live) ? a.snap + (size_t)tk * a.snap_stride + (size_t)h * DK * DV + t : nullptr;
 #pragma unroll
-        for (int k = 0; k < DK; ++k) {
-            s[k] = fmaf(ks[k], delta, s[k]);
-            if (live) S[k * DV] = s[k];
-            if (sn) sn[k * DV] = s[k];
-            o = fmaf(s[k], qs[k], o);
+        for (int k = 0; k < KS; ++k) {
+            s[k] = fmaf(ks[k0 + k], delta, s[k]);
+            if (live) S[(k0 + k) * DV] = s[k];
+            if (sn) sn[(k0 + k) * DV] = s[k];
+            o = fmaf(s[k], qs[k0 + k], o);
+        }
+        sh_o[slice][t] = o;
+        __syncthreads();
+
+        float o_tot = 0.f;
+        if (slice == 0) {
+#pragma unroll
+            for (int sl = 0; sl < SLICES; ++sl) o_tot += sh_o[sl][t];
         }
 
         // gated RMSNorm over the head:  (o * rsqrt(mean(o^2)+eps)) * w * gate(z)
-        float oss = block_sum(o * o, red);
-        float r = rsqrtf(oss / DV + a.eps);
-        float z = a.z[(size_t)tk * a.n_v_heads * DV + h * DV + t];
-        const float y = (o * r) * a.norm_w[t] * (a.sigmoid_gate ? 1.f / (1.f + expf(-z)) : silu(z));
-        a.out[(size_t)tk * a.out_stride + h * DV + t] = y;
-        if (a.q8.q) q8_store_chunk(y, tk * (a.n_v_heads * DV / 32) + ((h * DV + t) >> 5), a.q8);
+        float oss = block_sum(slice == 0 ? o_tot * o_tot : 0.f, red);
+        if (slice == 0) {
+            float r = rsqrtf(oss / DV + a.eps);
+            float z = a.z[(size_t)tk * a.n_v_heads * DV + h * DV + t];
+            const float y = (o_tot * r) * a.norm_w[t] * (a.sigmoid_gate ? 1.f / (1.f + expf(-z)) : silu(z));
+            a.out[(size_t)tk * a.out_stride + h * DV + t] = y;
+            if (a.q8.q) q8_store_chunk(y, tk * (a.n_v_heads * DV / 32) + ((h * DV + t) >> 5), a.q8);
+        }
     }
 }
 
@@ -119,7 +143,8 @@ void gdn_step(const GdnStepArgs& a, cudaStream_t s) {
         std::fprintf(stderr, "gdn_step: only dk=dv=128 compiled\n");
         std::abort();
     }
-    gdn_step_kernel<128, 128><<<a.n_v_heads, 128, 0, s>>>(a);
+    constexpr int SLICES = 8;
+    gdn_step_kernel<128, 128, SLICES><<<a.n_v_heads, 128 * SLICES, 0, s>>>(a);
 }
 
 }  // namespace qv::cuda

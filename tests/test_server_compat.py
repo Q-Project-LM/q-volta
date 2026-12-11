@@ -1696,6 +1696,120 @@ def test_reasoning_budget_and_length_inside_reasoning():
     assert results[0] == results[1]
 
 
+def test_response_format_with_thinking_open():
+    """response_format json_object / json_schema with thinking open preserves reasoning_content and puts valid JSON in content."""
+    s = Srv(qv_cmd("--mock-loop", "--mock-text", "alpha beta gamma ", "--reasoning-budget", "3"), name="rf_think")
+    try:
+        sch = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+        for kind, rf in (
+            ("obj", {"type": "json_object"}),
+            ("sch", {"type": "json_schema", "json_schema": {"name": "res", "schema": sch}}),
+        ):
+            r = s.req("POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "Return ok"}],
+                "max_tokens": 300,
+                "temperature": 0,
+                "response_format": rf,
+            })[2]["choices"][0]
+            assert r["finish_reason"] in ("stop", "length")
+            assert (r["message"].get("reasoning_content") or "").strip() != ""
+            parsed = json.loads(r["message"]["content"])
+            assert isinstance(parsed, dict)
+            if kind == "sch":
+                assert set(parsed.keys()) == {"ok"} and isinstance(parsed["ok"], bool)
+
+            st, _, ev, _ = s.sse("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "Return ok"}],
+                "max_tokens": 300,
+                "temperature": 0,
+                "response_format": rf,
+                "stream": True,
+            })
+            assert st == 200
+            rc_txt = "".join(e["choices"][0]["delta"].get("reasoning_content") or "" for e in ev[:-1] if e["choices"])
+            c_txt = "".join(e["choices"][0]["delta"].get("content") or "" for e in ev[:-1] if e["choices"])
+            assert rc_txt.strip() != ""
+            parsed_sse = json.loads(c_txt)
+            assert isinstance(parsed_sse, dict)
+            if kind == "sch":
+                assert set(parsed_sse.keys()) == {"ok"} and isinstance(parsed_sse["ok"], bool)
+    finally:
+        s.stop()
+
+
+def test_reasoning_budget_max_tokens_warning():
+    """When reasoning-budget >= max_tokens, warnings are emitted and generation still stops strictly at max_tokens."""
+    s = Srv(qv_cmd("--mock-loop", "--mock-text", "alpha beta gamma delta",
+                   "--reasoning-budget", "10", "--default-max-tokens", "8"), name="rbud_warn")
+    try:
+        st, _, body = s.req("POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "a"}],
+            "temperature": 0,
+            "max_tokens": 8,
+        })
+        assert st == 200
+        assert body["usage"]["completion_tokens"] <= 8
+        assert body["choices"][0]["finish_reason"] == "length"
+        assert body["choices"][0]["message"]["content"] == ""
+    finally:
+        s.stop()
+    with open(s.log.name, "r", encoding="utf-8", errors="replace") as f:
+        log = f.read()
+    assert "config reasoning-budget (10) >= default-max-tokens (8)" in log
+    assert "request max_tokens (8) <= reasoning-budget (10)" in log
+    assert "hit max_tokens (8) inside thinking block" in log
+
+
+def test_qwen4_no_asian_tokens_option_and_preset_parsing(tmp_path):
+    """Ensure --qwen4-no-asian-tokens CLI flags and preset parsing work cleanly."""
+    help_res = subprocess.run([QV_SERVER, "--help"], capture_output=True, text=True, timeout=30)
+    assert help_res.returncode == 0
+    assert "--qwen4-no-asian-tokens" in help_res.stdout
+
+    for flag in ("--qwen4-no-asian-tokens", "--no-qwen4-no-asian-tokens"):
+        s = Srv(qv_cmd(flag), name="q4noasian")
+        try:
+            assert s.req("GET", "/health")[0] == 200
+        finally:
+            s.stop()
+
+    ini = tmp_path / "qwen4_presets.ini"
+    ini.write_text(
+        "[*]\n"
+        "backend = mock\n"
+        f"tokenizer = {TOKJSON}\n"
+        "parallel = 1\n"
+        "[mock-q4]\n"
+        "model = dummy-q4.qv\n"
+        "qwen4-no-asian-tokens = true\n"
+        "mtp-grammar = false\n"
+        "dry-multiplier = 0\n"
+        "dry-allowed-length = 4\n"
+        "dry-penalty-last-n = 256\n"
+    )
+    s = Srv([QV_SERVER, "--port", "@PORT@", "--models-preset", str(ini)], name="q4preset")
+    try:
+        st, _, reply = s.req("POST", "/v1/chat/completions", {
+            "model": "mock-q4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        assert st == 200 and reply["model"] == "mock-q4"
+        st, _, props = s.req("GET", "/props?model=mock-q4&autoload=false")
+        assert st == 200
+        params = props["default_generation_settings"]["params"]
+        assert abs(params["dry_multiplier"] - 0.0) < 1e-6
+        assert params["dry_allowed_length"] == 4
+        assert params["dry_penalty_last_n"] == 256
+    finally:
+        s.stop()
+    with open(s.log.name, "r", encoding="utf-8", errors="replace") as f:
+        log = f.read()
+    assert "option 'qwen4-no-asian-tokens' is not supported" not in log
+    assert "not supported by qv_server" not in log
+
+
 def test_inkling_reminds_after_repeated_tool_result():
     inkling = os.environ.get("QV_INKLING_TOKENIZER_DIR", os.path.join(os.path.dirname(os.path.dirname(TOKJSON)), "Inkling-2-Mini"))
     tokenizer = os.path.join(inkling, "tokenizer.json")

@@ -12,6 +12,8 @@ namespace qv::grammar {
 struct SchemaOptions {
     bool dotall = false;    // regex '.' matches newlines
     bool compact = false;   // `space` matches nothing (forces compact JSON like {"a":1}); default allows llama.cpp's optional whitespace
+    bool thinking_forced_open = false;  // prompt left the model inside <think>: accept reasoning up to think_end before JSON
+    std::string think_end = "</think>";
 };
 
 // Incremental builder: several schemas / hand-written rules can share one grammar (used by the tool-call grammars).
@@ -43,7 +45,7 @@ std::string gbnf_literal(const std::string& s);
 std::string gbnf_rule_name(const std::string& s);
 
 // response_format {"type":"json_object"}: any JSON object (llama.cpp grammars/json.gbnf).
-std::string json_object_grammar();
+std::string json_object_grammar(SchemaOptions opt = {});
 
 // ---- tool calling
 struct ToolGrammarOptions {

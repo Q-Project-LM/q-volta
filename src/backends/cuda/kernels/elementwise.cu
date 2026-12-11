@@ -309,6 +309,158 @@ void extract_top_candidates(const float* x, int n, float margin, int max_cand,
     extract_top_candidates_batch(x, n, 1, margin, max_cand, cand_id, cand_val, meta, s);
 }
 
+constexpr int TK_BLOCKS = 128;
+constexpr int TK_MAX_K = 64;
+
+__device__ __forceinline__ bool cand_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ void bitonic_sort_512(float* sv, int* si) {
+    const int tid = threadIdx.x;
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int pass = 0; pass < 2; ++pass) {
+                const int i = tid + pass * 256;
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool desc = ((i & k) == 0);
+                    const float va = sv[i], vb = sv[ixj];
+                    const int ia = si[i], ib = si[ixj];
+                    const bool a_gt_b = cand_better(va, ia, vb, ib);
+                    if (desc ? !a_gt_b : a_gt_b) {
+                        sv[i] = vb; sv[ixj] = va;
+                        si[i] = ib; si[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ void topk_compact(float* sv, int* si, int& s_cnt,
+                                             float& s_thresh_v, int& s_thresh_i, int k_ext) {
+    const int tid = threadIdx.x;
+    const int cnt = s_cnt;
+    if (tid >= cnt) { sv[tid] = -INFINITY; si[tid] = 0x7fffffff; }
+    if (tid + 256 >= cnt) { sv[tid + 256] = -INFINITY; si[tid + 256] = 0x7fffffff; }
+    __syncthreads();
+    bitonic_sort_512(sv, si);
+    if (tid == 0) {
+        const int used = cnt < k_ext ? cnt : k_ext;
+        s_cnt = used;
+        if (used >= k_ext) {
+            s_thresh_v = sv[k_ext - 1];
+            s_thresh_i = si[k_ext - 1];
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(256) topk_pass1_kernel(
+        const float* __restrict__ x, int n, int k_ext,
+        float* __restrict__ tk_val, int* __restrict__ tk_id) {
+    __shared__ float sv[512];
+    __shared__ int si[512];
+    __shared__ int s_cnt;
+    __shared__ float s_thresh_v;
+    __shared__ int s_thresh_i;
+    const int tid = threadIdx.x;
+    if (tid == 0) { s_cnt = 0; s_thresh_v = -INFINITY; s_thresh_i = 0x7fffffff; }
+    __syncthreads();
+
+    const int row = blockIdx.y;
+    const float* xr = x + (size_t)row * n;
+    const int step = gridDim.x * 256;
+    for (int base = blockIdx.x * 256; base < n; base += step) {
+        const int i = base + tid;
+        if (i < n) {
+            const float v = xr[i];
+            if (cand_better(v, i, s_thresh_v, s_thresh_i)) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                sv[pos] = v;
+                si[pos] = i;
+            }
+        }
+        __syncthreads();
+        if (s_cnt >= 256) topk_compact(sv, si, s_cnt, s_thresh_v, s_thresh_i, k_ext);
+    }
+    if (s_cnt > 0) topk_compact(sv, si, s_cnt, s_thresh_v, s_thresh_i, k_ext);
+
+    const size_t out_off = ((size_t)row * gridDim.x + blockIdx.x) * k_ext;
+    if (tid < k_ext) {
+        const int cnt = s_cnt;
+        tk_val[out_off + tid] = (tid < cnt) ? sv[tid] : -INFINITY;
+        tk_id[out_off + tid] = (tid < cnt) ? si[tid] : 0x7fffffff;
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_pass2_kernel(
+        const float* __restrict__ tk_val, const int* __restrict__ tk_id,
+        int total_in, int n, int k_ext, int stride,
+        int* __restrict__ cid, float* __restrict__ cval, CandMeta* meta) {
+    __shared__ float sv[512];
+    __shared__ int si[512];
+    __shared__ int s_cnt;
+    __shared__ float s_thresh_v;
+    __shared__ int s_thresh_i;
+    const int tid = threadIdx.x;
+    if (tid == 0) { s_cnt = 0; s_thresh_v = -INFINITY; s_thresh_i = 0x7fffffff; }
+    __syncthreads();
+
+    const int row = blockIdx.y;
+    const float* rval = tk_val + (size_t)row * total_in;
+    const int* rid = tk_id + (size_t)row * total_in;
+    for (int base = 0; base < total_in; base += 256) {
+        const int i = base + tid;
+        if (i < total_in) {
+            const float v = rval[i];
+            const int id = rid[i];
+            if (id < n && cand_better(v, id, s_thresh_v, s_thresh_i)) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                sv[pos] = v;
+                si[pos] = id;
+            }
+        }
+        __syncthreads();
+        if (s_cnt >= 256) topk_compact(sv, si, s_cnt, s_thresh_v, s_thresh_i, k_ext);
+    }
+    if (s_cnt > 0) topk_compact(sv, si, s_cnt, s_thresh_v, s_thresh_i, k_ext);
+
+    const int k_out = n < k_ext ? n : k_ext;
+    int* cidr = cid + (size_t)row * stride;
+    float* cvalr = cval + (size_t)row * stride;
+    if (tid < k_out) {
+        cidr[tid] = si[tid];
+        cvalr[tid] = sv[tid];
+    }
+    if (tid == 0) {
+        meta[row].mx = k_out > 0 ? sv[0] : -INFINITY;
+        meta[row].sum_exp = 0.0f;
+        meta[row].count = k_out;
+    }
+}
+
+static float* g_tk_val = nullptr;
+static int* g_tk_id = nullptr;
+static int g_tk_cap = 0;
+
+void extract_topk_batch(const float* x, int n, int n_rows, int k_ext, int stride,
+                        int* cand_id, float* cand_val, CandMeta* meta, cudaStream_t s) {
+    if (n_rows <= 0 || k_ext <= 0 || k_ext > TK_MAX_K) return;
+    if (n_rows > g_tk_cap) {
+        if (g_tk_val) cudaFree(g_tk_val);
+        if (g_tk_id) cudaFree(g_tk_id);
+        QV_CUDA_CHECK(cudaMalloc(&g_tk_val, (size_t)n_rows * TK_BLOCKS * TK_MAX_K * sizeof(float)));
+        QV_CUDA_CHECK(cudaMalloc(&g_tk_id, (size_t)n_rows * TK_BLOCKS * TK_MAX_K * sizeof(int)));
+        g_tk_cap = n_rows;
+    }
+    topk_pass1_kernel<<<dim3(TK_BLOCKS, n_rows), 256, 0, s>>>(x, n, k_ext, g_tk_val, g_tk_id);
+    topk_pass2_kernel<<<dim3(1, n_rows), 256, 0, s>>>(
+        g_tk_val, g_tk_id, TK_BLOCKS * k_ext, n, k_ext, stride, cand_id, cand_val, meta);
+}
+
 __global__ void draft_sample_kernel(const int* __restrict__ d_cand_id, const float* __restrict__ d_cand_val,
                                     const CandMeta* __restrict__ d_meta, GpuDraftParams p, uint64_t seed,
                                     int* __restrict__ d_q_id, float* __restrict__ d_q_prob,
@@ -484,9 +636,43 @@ void sample_draft_gpu(const float* logits, int n, const GpuDraftParams& p, uint6
                       int* d_cand_id, float* d_cand_val, CandMeta* d_meta,
                       int* d_q_id, float* d_q_prob, int* d_q_cnt, int* d_draft_out, cudaStream_t s) {
     const int max_ext = p.max_extract > 0 ? p.max_extract : DRAFT_MAX_CAND;
-    extract_top_candidates_batch(logits, n, 1, p.margin, max_ext, d_cand_id, d_cand_val, d_meta, s);
+    const int need_k = p.top_k > p.min_keep ? p.top_k : p.min_keep;
+    if (p.temperature > 0.0f && p.top_k > 0 && need_k <= TK_MAX_K) {
+        extract_topk_batch(logits, n, 1, TK_MAX_K, max_ext, d_cand_id, d_cand_val, d_meta, s);
+    } else {
+        extract_top_candidates_batch(logits, n, 1, p.margin, max_ext, d_cand_id, d_cand_val, d_meta, s);
+    }
     draft_sample_kernel<<<1, DRAFT_MAX_CAND, 0, s>>>(d_cand_id, d_cand_val, d_meta, p, seed,
                                                      d_q_id, d_q_prob, d_q_cnt, d_draft_out);
+}
+
+__global__ void apply_logit_deltas_kernel(float* __restrict__ logits, int n,
+                                          const int* __restrict__ d_ids,
+                                          const float* __restrict__ d_deltas, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const int id = d_ids[i];
+        if (id >= 0 && id < n) logits[id] += d_deltas[i];
+    }
+}
+
+void apply_logit_deltas(float* logits, int n, const int* d_ids, const float* d_deltas, int count, cudaStream_t s) {
+    if (count <= 0 || !d_ids || !d_deltas) return;
+    apply_logit_deltas_kernel<<<(count + 255) / 256, 256, 0, s>>>(logits, n, d_ids, d_deltas, count);
+}
+
+__global__ void apply_logit_ban_mask_kernel(float* __restrict__ logits, int n,
+                                            const uint32_t* __restrict__ d_mask) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (idx < n && ((d_mask[idx >> 5] >> (idx & 31)) & 1u)) {
+        logits[size_t(row) * n + idx] = -INFINITY;
+    }
+}
+
+void apply_logit_ban_mask(float* logits, int n, int n_rows, const uint32_t* d_mask, cudaStream_t s) {
+    if (n <= 0 || n_rows <= 0 || !d_mask) return;
+    apply_logit_ban_mask_kernel<<<dim3((n + 255) / 256, n_rows), 256, 0, s>>>(logits, n, d_mask);
 }
 
 }  // namespace qv::cuda
