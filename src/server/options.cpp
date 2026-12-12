@@ -44,6 +44,7 @@ const OwnFlag kOwn[] = {
     {"--ngram-mlock", "ngram-mlock", 0}, {"--no-ngram-mlock", "no-ngram-mlock", 0},
     {"--qwen4-no-asian-tokens", "qwen4-no-asian-tokens", 0}, {"--no-qwen4-no-asian-tokens", "no-qwen4-no-asian-tokens", 0},
     {"--checkpoint-mlock", "checkpoint-mlock", 0}, {"--no-checkpoint-mlock", "no-checkpoint-mlock", 0},
+    {"--dry-content-multiplier", "dry-content-multiplier", 1}, {"--dry-content-base", "dry-content-base", 1},
 };
 
 std::string lower_ascii(std::string s) {
@@ -99,6 +100,23 @@ std::string read_file(const std::string& p) {
     return ss.str();
 }
 
+std::string unescape_breaker(const std::string& v) {
+    if (v.find('\\') == std::string::npos) return v;
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '\\' && i + 1 < v.size()) {
+            char nxt = v[i + 1];
+            if (nxt == 'n') { out.push_back('\n'); ++i; continue; }
+            if (nxt == 'r') { out.push_back('\r'); ++i; continue; }
+            if (nxt == 't') { out.push_back('\t'); ++i; continue; }
+            if (nxt == '\\') { out.push_back('\\'); ++i; continue; }
+        }
+        out.push_back(v[i]);
+    }
+    return out;
+}
+
 // Flags handled by apply(); everything else in the table is "accepted, ignored".
 const std::set<std::string>& handled() {
     static const std::set<std::string> s = {
@@ -106,7 +124,7 @@ const std::set<std::string>& handled() {
         "alias", "parallel", "cont-batching", "cache-prompt", "jinja", "chat-template", "chat-template-file", "chat-template-kwargs", "reasoning-format",
         "reasoning", "reasoning-budget", "reasoning-budget-message", "reasoning-effort", "metrics", "slots", "props", "embedding", "predict", "temp", "top-k", "top-p", "min-p",
         "typical", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "repeat-last-n", "presence-penalty", "frequency-penalty",
-        "dry-multiplier", "dry-base", "dry-allowed-length", "dry-penalty-last-n", "dry-sequence-breaker", "mirostat", "mirostat-lr", "mirostat-ent",
+        "dry-multiplier", "dry-base", "dry-content-multiplier", "dry-content-base", "dry-allowed-length", "dry-penalty-last-n", "dry-sequence-breaker", "mirostat", "mirostat-lr", "mirostat-ent",
         "dynatemp-range", "dynatemp-exp", "seed", "samplers", "ignore-eos", "logit-bias", "timeout", "path", "ui", "log-disable", "verbose", "log-verbosity",
         "slot-save-path", "special", "cors-origins", "cors-methods", "cors-headers", "cors-credentials", "api-prefix", "min-keep", "grammar", "grammar-file", "json-schema", "json-schema-file", "help", "version",
         "backend", "kv", "kv4-kmode", "mtp", "no-mtp", "mtp-grammar", "no-mtp-grammar", "mtp-depth", "mtp-max-ctx", "mtp-file", "prefill-chunk", "tokenizer", "no-embedded-defaults", "max-queue", "mock-text", "mock-loop", "mock-delay-us",
@@ -181,9 +199,16 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
     else if (c == "frequency-penalty") o.frequency_penalty = to_f(val, flag);
     else if (c == "dry-multiplier") o.dry_multiplier = to_f(val, flag);
     else if (c == "dry-base") o.dry_base = to_f(val, flag);
+    else if (c == "dry-content-multiplier") {
+        const std::string l = lower_ascii(val);
+        o.dry_content_multiplier = (l == "auto" || l == "inherit") ? -1.0f : to_f(val, flag);
+    } else if (c == "dry-content-base") {
+        const std::string l = lower_ascii(val);
+        o.dry_content_base = (l == "auto" || l == "inherit") ? 0.0f : to_f(val, flag);
+    }
     else if (c == "dry-allowed-length") o.dry_allowed_length = to_int(val, flag);
     else if (c == "dry-penalty-last-n") o.dry_penalty_last_n = to_int(val, flag);
-    else if (c == "dry-sequence-breaker") { if (!o.dry_breakers_user) { o.dry_sequence_breakers.clear(); o.dry_breakers_user = true; } if (val != "none") o.dry_sequence_breakers.push_back(val); }
+    else if (c == "dry-sequence-breaker") { if (!o.dry_breakers_user) { o.dry_sequence_breakers.clear(); o.dry_breakers_user = true; } if (val != "none") o.dry_sequence_breakers.push_back(unescape_breaker(val)); }
     else if (c == "mirostat") o.mirostat = to_int(val, flag);
     else if (c == "mirostat-lr") o.mirostat_eta = to_f(val, flag);
     else if (c == "mirostat-ent") o.mirostat_tau = to_f(val, flag);

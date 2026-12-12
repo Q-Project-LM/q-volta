@@ -45,6 +45,7 @@ void print_help() {
         "  --weight-vram-mb N (auto|unlimited|all or MiB for Qwen4 weights)   --ngram-preload [on|off|auto] / --no-ngram-preload (default auto: RAM warmup when MemAvailable >= size + 1 GiB)\n"
         "  --ngram-mlock / --no-ngram-mlock (lock preloaded Qwen4 n-gram pages, default on)   --checkpoint-mlock / --no-checkpoint-mlock (lock L1/L2 checkpoints, default on)\n"
         "  --qwen4-no-asian-tokens / --no-qwen4-no-asian-tokens (Qwen4 only: mask Asian-script tokens on GPU, default off)\n"
+        "  --dry-content-multiplier F|auto  --dry-content-base F|auto (override DRY outside thinking; auto inherits --dry-multiplier/--dry-base)\n"
         "  --max-queue N (503 beyond N waiting requests; default unbounded like llama-server)\n"
         "  mock backend (tests): --mock-text TEXT --mock-loop --mock-delay-us N (env QV_MOCK_LOAD_MS delays loading)\n");
 }

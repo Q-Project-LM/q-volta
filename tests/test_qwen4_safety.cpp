@@ -112,16 +112,36 @@ void test_dry_penalties_and_breakers() {
         logits[13] = 5.0f;
         logits[14] = 4.0f;
 
-        // With dry_breaker_ids containing 900, streak after 900 is only {11, 12} (len=2 < 3) -> token 13 NOT penalized
-        qv::Sampler s_expanded(sp, prompt);
+        // Prompt tokens alone are never penalized by DRY (DRY scans only generated tokens).
+        {
+            qv::Sampler s_prompt_only(sp, prompt);
+            std::vector<float> lp = logits;
+            CHECK(s_prompt_only.sample(lp) == 13);
+        }
+
+        // With dry_breaker_ids containing 900 in generated tokens, streak after 900 is only {11, 12} (len=2 < 3) -> token 13 NOT penalized
+        qv::Sampler s_expanded(sp, {});
+        for (int tok : prompt) s_expanded.accept(tok);
         std::vector<float> l1 = logits;
         CHECK(s_expanded.sample(l1) == 13);
 
         // Without dry_breaker_ids, fallback only sees breaker {1} -> streak length 4 >= 3 penalizes token 13 by -10.0 -> chooses 14!
         sp.dry_breaker_ids.clear();
-        qv::Sampler s_fallback(sp, prompt);
+        qv::Sampler s_fallback(sp, {});
+        for (int tok : prompt) s_fallback.accept(tok);
         std::vector<float> l2 = logits;
         CHECK(s_fallback.sample(l2) == 14);
+
+        // Separate content DRY settings: disabling dry_content_multiplier skips penalty outside reasoning
+        sp.dry_content_multiplier = 0.0f;
+        qv::Sampler s_split(sp, {});
+        for (int tok : prompt) s_split.accept(tok);
+        s_split.set_dry_in_reasoning(false);
+        std::vector<float> l_content = logits;
+        CHECK(s_split.sample(l_content) == 13);
+        s_split.set_dry_in_reasoning(true);
+        std::vector<float> l_reason = logits;
+        CHECK(s_split.sample(l_reason) == 14);
     }
 }
 

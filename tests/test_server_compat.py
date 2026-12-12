@@ -1773,6 +1773,12 @@ def test_qwen4_no_asian_tokens_option_and_preset_parsing(tmp_path):
         finally:
             s.stop()
 
+    s = Srv(qv_cmd("--dry-sequence-breaker", "none"), name="q4drybrk")
+    try:
+        assert s.req("GET", "/health")[0] == 200
+    finally:
+        s.stop()
+
     ini = tmp_path / "qwen4_presets.ini"
     ini.write_text(
         "[*]\n"
@@ -1786,6 +1792,7 @@ def test_qwen4_no_asian_tokens_option_and_preset_parsing(tmp_path):
         "dry-multiplier = 0\n"
         "dry-allowed-length = 4\n"
         "dry-penalty-last-n = 256\n"
+        "dry-sequence-breaker = \\n\n"
     )
     s = Srv([QV_SERVER, "--port", "@PORT@", "--models-preset", str(ini)], name="q4preset")
     try:

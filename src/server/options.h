@@ -86,6 +86,7 @@ struct Options {
     float repeat_penalty = 1.0f, presence_penalty = 0.0f, frequency_penalty = 0.0f;
     int repeat_last_n = 64;
     float dry_multiplier = 0.0f, dry_base = 1.75f;
+    float dry_content_multiplier = -1.0f, dry_content_base = 0.0f;  // <0 / <1.0 inherit dry_multiplier / dry_base
     int dry_allowed_length = 2, dry_penalty_last_n = 64;
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};
     bool dry_breakers_user = false;

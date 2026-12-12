@@ -1036,17 +1036,25 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
                 o.dry_multiplier = 0.8f;
                 add_def("dry-multiplier", "0.8");
             }
+            if (!o.given.count("dry-content-multiplier")) {
+                o.dry_content_multiplier = 0.0f;
+                add_def("dry-content-multiplier", "0");
+            }
             if (!o.given.count("dry-base")) {
-                o.dry_base = 1.75f;
-                add_def("dry-base", "1.75");
+                o.dry_base = 1.1f;
+                add_def("dry-base", "1.1");
             }
             if (!o.given.count("dry-allowed-length")) {
-                o.dry_allowed_length = 4;
-                add_def("dry-allowed-length", "4");
+                o.dry_allowed_length = 28;
+                add_def("dry-allowed-length", "28");
             }
             if (!o.given.count("dry-penalty-last-n")) {
                 o.dry_penalty_last_n = 256;
                 add_def("dry-penalty-last-n", "256");
+            }
+            if (!o.dry_breakers_user) {
+                o.dry_sequence_breakers.clear();
+                add_def("dry-sequence-breakers", "none");
             }
             if (!applied.empty() && !o.log_disable) {
                 std::fprintf(stderr, "[qv_server] applied Qwen4 defaults: %s\n", applied.c_str());

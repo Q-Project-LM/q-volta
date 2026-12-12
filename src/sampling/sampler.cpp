@@ -8,7 +8,7 @@
 
 namespace qv {
 
-Sampler::Sampler(const SamplingParams& p, const std::vector<int>& prompt) : p_(p), hist_(prompt) {
+Sampler::Sampler(const SamplingParams& p, const std::vector<int>& prompt) : p_(p), hist_(prompt), prompt_len_(prompt.size()) {
     uint32_t seed = p.has_seed ? (uint32_t)p.seed : (uint32_t)(std::random_device{}() ^ (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
     rng_.seed(seed);
     mu_ = 2.0f * p.mirostat_tau;
@@ -38,7 +38,11 @@ void Sampler::apply_penalties(std::vector<float>& lg) const {
 // context (suffix match length >= allowed_length) is penalised by multiplier * base^(len - allowed_length).
 // Simplified matching (direct suffix comparison, match length capped at 64; sequence breakers act on single tokens).
 void Sampler::apply_dry(std::vector<float>& lg) const {
-    if (p_.dry_multiplier <= 0 || p_.dry_base < 1.0f || hist_.size() < 2) return;
+    const float eff_mult = dry_in_reasoning_ ? p_.dry_multiplier
+        : (p_.dry_content_multiplier >= 0.0f ? p_.dry_content_multiplier : p_.dry_multiplier);
+    const float eff_base = dry_in_reasoning_ ? p_.dry_base
+        : (p_.dry_content_base >= 1.0f ? p_.dry_content_base : p_.dry_base);
+    if (eff_mult <= 0.0f || eff_base < 1.0f || hist_.size() <= prompt_len_ + 1) return;
     std::vector<int> br_fallback;
     const std::vector<int>& br = !p_.dry_breaker_ids.empty() ? p_.dry_breaker_ids : [&]() -> const std::vector<int>& {
         br_fallback.reserve(p_.dry_breaker_tokens.size());
@@ -46,8 +50,8 @@ void Sampler::apply_dry(std::vector<float>& lg) const {
         return br_fallback;
     }();
     std::vector<std::pair<int, float>> deltas;
-    qv::compute_dry_penalties(hist_.data(), hist_.size(),
-                              p_.dry_multiplier, p_.dry_base, p_.dry_allowed_length, p_.dry_penalty_last_n,
+    qv::compute_dry_penalties(hist_.data() + prompt_len_, hist_.size() - prompt_len_,
+                              eff_mult, eff_base, p_.dry_allowed_length, p_.dry_penalty_last_n,
                               br, deltas);
     for (const auto& [t, d] : deltas) {
         if (t >= 0 && t < (int)lg.size()) lg[t] += d;

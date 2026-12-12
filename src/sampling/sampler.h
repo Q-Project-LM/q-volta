@@ -55,6 +55,8 @@ struct SamplingParams {
     float frequency_penalty = 0.0f; // llama: logit -= frequency * count
     float dry_multiplier = 0.0f;
     float dry_base = 1.75f;
+    float dry_content_multiplier = -1.0f;  // < 0: inherit dry_multiplier; 0: disable DRY outside thinking
+    float dry_content_base = 0.0f;         // < 1.0: inherit dry_base
     int dry_allowed_length = 2;
     int dry_penalty_last_n = 64;    // 0 = disabled, -1 = whole context
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};
@@ -70,18 +72,19 @@ struct SamplingParams {
 
     bool greedy() const { return temperature <= 0.0f && mirostat == 0; }
     bool has_non_dry_penalties() const { return presence_penalty != 0 || frequency_penalty != 0 || repeat_penalty != 1.0f; }
-    bool has_penalties() const { return has_non_dry_penalties() || dry_multiplier > 0; }
+    bool has_penalties() const { return has_non_dry_penalties() || dry_multiplier > 0.0f || dry_content_multiplier > 0.0f; }
     // True when the engine's own argmax() gives the answer (no host logits needed).
     bool engine_argmax_ok() const { return greedy() && !has_penalties() && logit_bias.empty(); }
     // True when Engine::decode_speculative matches Sampler's filter & temperature chain.
     bool speculative_ok(bool allow_dry = false) const {
         if (mirostat != 0 || has_non_dry_penalties() || !logit_bias.empty()) return false;
-        if (dry_multiplier > 0.0f && (!allow_dry || greedy())) return false;
+        const bool has_dry = dry_multiplier > 0.0f || dry_content_multiplier > 0.0f;
+        if (has_dry && (!allow_dry || greedy())) return false;
         if (typical_p < 1.0f || top_n_sigma > 0.0f || xtc_probability > 0.0f || dynatemp_range > 0.0f) return false;
         int prev_stage = -1;
         for (const auto& s : samplers) {
             int stage = -1;
-            if (s == "dry" && dry_multiplier > 0.0f) stage = 0;
+            if (s == "dry" && has_dry) stage = 0;
             else if (s == "top_k" && top_k > 0) stage = 1;
             else if (s == "top_p" && top_p < 1.0f) stage = 2;
             else if (s == "min_p" && min_p > 0.0f) stage = 3;
@@ -107,6 +110,7 @@ class Sampler {
     bool want_post_ = false;  // keep the post-chain candidate probabilities (llama post_sampling_probs)
     void set_constraint(std::shared_ptr<LogitsConstraint> c) { constraint_ = std::move(c); }
     void set_mask(std::shared_ptr<LogitMask> m) { constraint_ = std::make_shared<detail::MaskConstraint>(std::move(m)); }
+    void set_dry_in_reasoning(bool v) { dry_in_reasoning_ = v; }
     bool has_mask() const { return constraint_ != nullptr; }
     // logits are modified in place. Does not record the token; call accept().
     int sample(std::vector<float>& logits);
@@ -122,6 +126,8 @@ class Sampler {
     struct Cand { int id; float logit; float p; };
     SamplingParams p_;
     std::vector<int> hist_;  // prompt + generated tokens
+    size_t prompt_len_ = 0;
+    bool dry_in_reasoning_ = true;
     std::mt19937 rng_;
     float mu_;
     std::shared_ptr<LogitsConstraint> constraint_;

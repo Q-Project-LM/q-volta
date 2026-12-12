@@ -365,6 +365,8 @@ Value App::gen_settings(const Task& t, int flavor) const {  // flavor 0: complet
     o.set("frequency_penalty", f(s.frequency_penalty));
     o.set("dry_multiplier", f(s.dry_multiplier));
     o.set("dry_base", f(s.dry_base));
+    o.set("dry_content_multiplier", f(s.dry_content_multiplier));
+    o.set("dry_content_base", f(s.dry_content_base));
     o.set("dry_allowed_length", s.dry_allowed_length);
     o.set("dry_penalty_last_n", s.dry_penalty_last_n);
     if (flavor == 0) { Value a = Value::array(); for (auto& x : s.dry_sequence_breakers) a.push(x); o.set("dry_sequence_breakers", std::move(a)); }
@@ -495,6 +497,8 @@ void App::parse_sampling(const Value& bv, Task& t) {
     s.frequency_penalty = (float)b.num("frequency_penalty", o.frequency_penalty);
     s.dry_multiplier = (float)b.num("dry_multiplier", o.dry_multiplier);
     s.dry_base = (float)b.num("dry_base", o.dry_base);
+    s.dry_content_multiplier = (float)b.num("dry_content_multiplier", o.dry_content_multiplier);
+    s.dry_content_base = (float)b.num("dry_content_base", o.dry_content_base);
     s.dry_allowed_length = b.integer("dry_allowed_length", o.dry_allowed_length);
     s.dry_penalty_last_n = b.integer("dry_penalty_last_n", o.dry_penalty_last_n);
     s.dry_sequence_breakers = o.dry_sequence_breakers;
@@ -505,7 +509,7 @@ void App::parse_sampling(const Value& bv, Task& t) {
     }
     if (tok.vocab_size() > 0) {
         for (auto& br : s.dry_sequence_breakers) { auto ids = tok.encode(br, false); if (!ids.empty()) s.dry_breaker_tokens.push_back(ids); }
-        if (s.dry_multiplier > 0.0f) s.dry_breaker_ids = resolve_dry_breakers(s.dry_sequence_breakers);
+        if (s.dry_multiplier > 0.0f || s.dry_content_multiplier > 0.0f) s.dry_breaker_ids = resolve_dry_breakers(s.dry_sequence_breakers);
     }
     s.mirostat = b.integer("mirostat", o.mirostat);
     s.mirostat_tau = (float)b.num("mirostat_tau", o.mirostat_tau);
@@ -1302,6 +1306,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                              "generation will stop at max_tokens and may truncate inside thinking\n",
                              sid, budget, t.reasoning_budget);
             }
+            const size_t gen_start = cached_.size();
             auto td0 = now();
             auto stamp = [&](Chunk& k) { k.n_cache = r.n_cache; k.n_prompt_eval = r.n_prompt_eval; k.prompt_ms = r.prompt_ms; k.predicted_ms = ms(td0, now()); };
             // engine part of picking the next token (caller holds the engine turn): argmax id, or -1 with the logits copied to `lg`
@@ -1315,7 +1320,13 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 have_tp = false;
                 if (a >= 0) return a;
                 if (want_probs) raw = lg;
-                int tkn = argmax_ok ? (int)(std::max_element(lg.begin(), lg.end()) - lg.begin()) : sampler.sample(lg);
+                int tkn = 0;
+                if (argmax_ok) {
+                    tkn = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+                } else {
+                    sampler.set_dry_in_reasoning(in_reasoning());
+                    tkn = sampler.sample(lg);
+                }
                 if (want_probs) {
                     have_tp = true;
                     tp.id = tkn;
@@ -1547,9 +1558,14 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                             ssp.min_p = has_sampler("min_p") ? t.sp.min_p : 0.0f;
                             ssp.min_keep = t.sp.min_keep;
                             ssp.seed = sampler.next_seed();
-                            if (has_sampler("dry") && t.sp.dry_multiplier > 0.0f && t.sp.dry_base >= 1.0f && t.sp.dry_penalty_last_n != 0) {
-                                ssp.dry.multiplier = t.sp.dry_multiplier;
-                                ssp.dry.base = t.sp.dry_base;
+                            const bool dry_think = in_reasoning();
+                            const float eff_dry_mult = dry_think ? t.sp.dry_multiplier
+                                : (t.sp.dry_content_multiplier >= 0.0f ? t.sp.dry_content_multiplier : t.sp.dry_multiplier);
+                            const float eff_dry_base = dry_think ? t.sp.dry_base
+                                : (t.sp.dry_content_base >= 1.0f ? t.sp.dry_content_base : t.sp.dry_base);
+                            if (has_sampler("dry") && eff_dry_mult > 0.0f && eff_dry_base >= 1.0f && t.sp.dry_penalty_last_n != 0) {
+                                ssp.dry.multiplier = eff_dry_mult;
+                                ssp.dry.base = eff_dry_base;
                                 ssp.dry.allowed_length = t.sp.dry_allowed_length;
                                 ssp.dry.penalty_last_n = t.sp.dry_penalty_last_n;
                                 if (!t.sp.dry_breaker_ids.empty()) {
@@ -1560,8 +1576,9 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                                         if (!br.empty()) ssp.dry.breaker_ids.push_back(br[0]);
                                     }
                                 }
-                                const size_t keep = t.sp.dry_penalty_last_n < 0 ? cached_.size()
-                                    : std::min(cached_.size(), (size_t)t.sp.dry_penalty_last_n);
+                                const size_t gen_n = cached_.size() > gen_start ? (cached_.size() - gen_start) : 0;
+                                const size_t keep = t.sp.dry_penalty_last_n < 0 ? gen_n
+                                    : std::min(gen_n, (size_t)t.sp.dry_penalty_last_n);
                                 ssp.dry.history.assign(cached_.end() - (ptrdiff_t)keep, cached_.end());
                             }
                             EngOp op(*this, sid);
