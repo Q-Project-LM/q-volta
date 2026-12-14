@@ -121,6 +121,7 @@ Value App::model_json() const {
     meta.set("vocab_type", 2);
     meta.set("n_vocab", tok.vocab_size());
     meta.set("n_ctx", n_ctx);
+    m.set("max_model_len", n_ctx);
     long long n_ctx_train = model_arch == "mock" ? n_ctx : 262144;
     Value qvm = Value::object();
     if (!model_meta_json.empty()) {
@@ -175,7 +176,9 @@ void App::handle_models(http::Conn& c) {
                 m.set("created", started_at);
                 m.set("owned_by", "q-volta");
                 Value meta = Value::object();
-                meta.set("n_ctx", p.opts.ctx > 0 ? p.opts.ctx : 4096);
+                const int p_ctx = p.opts.ctx > 0 ? p.opts.ctx : 4096;
+                m.set("max_model_len", p_ctx);
+                meta.set("n_ctx", p_ctx);
                 m.set("meta", std::move(meta));
             }
             Value st = Value::object();

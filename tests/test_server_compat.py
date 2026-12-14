@@ -1370,7 +1370,7 @@ def diff(a, b, path=""):
 ALLOWED = [
     (r"POST /v1/chat/completions thinking", "(extra|missing)", r".*/(reasoning_content|content)$"),   # ours extracts reasoning for the Qwen3.8 thinking template
     (r"GET /props", "(missing|extra|type)", r"^/(chat_template_caps/.*|media_marker|model_ftype)$"),
-    (r"GET /v1/models|GET /models", "(missing|extra|type)", r"^/(data\[\]/(meta/.*)|models\[\]/details/.*)$"),
+    (r"GET /v1/models|GET /models", "(missing|extra|type)", r"^/(data\[\]/(meta/.*|max_model_len)|models\[\]/details/.*)$"),
     (r".*", "(missing|extra|type)", r"^/(generation_settings|default_generation_settings/params)/(chat_format|reasoning_format|samplers)$"),
 ]
 HDR_IGNORE = {"server", "date", "content-length", "access-control-allow-origin", "keep-alive", "connection", "accept-ranges", "process-start-time-unix"}

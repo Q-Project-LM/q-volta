@@ -120,6 +120,6 @@ def test_no_vision_server(tmpl):
         st, _, b = s.req("GET", "/props")
         assert b["modalities"]["vision"] is False
         st, _, b = s.req("POST", "/v1/chat/completions", msg(durl(png(40, 40))))
-        assert st == 500 and "image input is not supported" in b["error"]["message"]
+        assert st == 400 and b["error"]["type"] == "invalid_request_error" and "image modality is not supported" in b["error"]["message"].lower()
     finally:
         s.stop()

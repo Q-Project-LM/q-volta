@@ -52,6 +52,7 @@ class ChatTemplates {
     bool jinja_active_ = false;
     bool custom_ = false;  // --chat-template given: no native fallback
     std::unique_ptr<chat::ChatTemplate> jt_;
+    std::vector<std::string> effort_levels_;
 };
 
 }  // namespace qv::server

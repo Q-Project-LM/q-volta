@@ -32,12 +32,41 @@ ChatTemplates::ChatTemplates(const std::string& model_template, const std::strin
         if (custom_) throw std::runtime_error(std::string("failed to compile the chat template: ") + e.what());
         warn = std::string("the model's chat template could not be compiled by the Jinja interpreter (") + e.what() + "); using the built-in Qwen3.8 renderer";
     }
+    if (kind_ == Kind::Qwen38) {
+        effort_levels_ = {"low", "medium", "xhigh"};
+    } else if (jt_ && jt_->source().find("reasoning_effort") != std::string::npos) {
+        jd::Value probe_msgs = jd::Value::array();
+        jd::Value msg = jd::Value::object();
+        msg.set("role", "user");
+        msg.set("content", "hi");
+        probe_msgs.push(std::move(msg));
+        auto probe = [&](const std::string& lv) -> bool {
+            chat::RenderInputs ri;
+            ri.messages = probe_msgs;
+            ri.add_generation_prompt = true;
+            ri.reasoning_effort = lv;
+            ri.eos_token = "<|im_end|>";
+            try {
+                (void)jt_->render(ri);
+                return true;
+            } catch (const std::exception&) {
+                return false;
+            }
+        };
+        if (!probe("__qv_invalid_effort__")) {
+            for (const char* lv : {"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+                if (probe(lv)) effort_levels_.emplace_back(lv);
+            }
+        } else {
+            effort_levels_ = {"low", "medium", "high"};
+        }
+    }
 }
 
 jd::Value ChatTemplates::caps() const {
     using jd::Value;
     Value c = Value::object();
-    const bool q = kind_ == Kind::Qwen38 || (jt_ && jt_->source().find("reasoning_effort") != std::string::npos);
+    const bool q = !effort_levels_.empty();
     const bool t = supports_tools();
     c.set("supports_object_arguments", t);
     c.set("supports_parallel_tool_calls", t);
@@ -47,9 +76,9 @@ jd::Value ChatTemplates::caps() const {
     c.set("supports_system_role", true);
     c.set("supports_tool_calls", t);
     c.set("supports_tools", t);
-    c.set("supports_typed_content", q);
+    c.set("supports_typed_content", kind_ == Kind::Qwen38 || q);
     Value lv = Value::array();
-    if (q) for (const char* l : {"low", "medium", "xhigh"}) lv.push(l);
+    for (const auto& l : effort_levels_) lv.push(l);
     c.set("reasoning_effort_levels", std::move(lv));
     c.set("reasoning_effort_rejected", Value::array());
     return c;

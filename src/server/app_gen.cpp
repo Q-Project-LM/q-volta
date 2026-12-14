@@ -320,6 +320,13 @@ Value int_array(const std::vector<int>& v) { Value a = Value::array(); for (int 
     throw ApiError{status, msg, t, Value()};
 }
 
+[[noreturn]] void throw_invalid_param(const std::string& param, const std::string& msg) {
+    Value extra = Value::object();
+    extra.set("param", param);
+    extra.set("code", "invalid_value");
+    throw ApiError{400, msg, "invalid_request_error", std::move(extra)};
+}
+
 std::string error_json(const ApiError& e) {
     Value err = Value::object();
     err.set("code", e.status);
@@ -487,8 +494,12 @@ void App::parse_sampling(const Value& bv, Task& t) {
     Body b{bv};
     SamplingParams& s = t.sp;
     s.temperature = (float)b.num("temperature", o.temp);
+    if (b.g("temperature") && (!std::isfinite(s.temperature) || s.temperature < 0.0f))
+        throw_invalid_param("temperature", "Invalid 'temperature': value must be >= 0.0");
     s.top_k = b.integer("top_k", o.top_k);
     s.top_p = (float)b.num("top_p", o.top_p);
+    if (b.g("top_p") && (!std::isfinite(s.top_p) || s.top_p <= 0.0f || s.top_p > 1.0f))
+        throw_invalid_param("top_p", "Invalid 'top_p': value must be in (0.0, 1.0]");
     s.min_p = (float)b.num("min_p", o.min_p);
     s.typical_p = (float)b.num("typical_p", o.typical_p);
     s.top_n_sigma = (float)b.num("top_n_sigma", o.top_n_sigma);
@@ -566,6 +577,14 @@ void App::parse_sampling(const Value& bv, Task& t) {
     t.sse_ping_interval = b.integer("sse_ping_interval", o.sse_ping_interval);
     t.return_tokens = b.boolean("return_tokens", false);
     t.stream = b.boolean("stream", false);
+    if (b.g("max_tokens")) {
+        const int mt = b.integer("max_tokens", 0);
+        if (mt <= 0) throw_invalid_param("max_tokens", "Invalid 'max_tokens': value must be > 0");
+    }
+    if (b.g("max_completion_tokens")) {
+        const int mct = b.integer("max_completion_tokens", 0);
+        if (mct <= 0) throw_invalid_param("max_completion_tokens", "Invalid 'max_completion_tokens': value must be > 0");
+    }
     t.n_predict = b.integer("n_predict", b.integer("max_tokens", b.integer("max_completion_tokens", o.n_predict)));
     if (const Value* v = b.g("n_predict")) (void)v; else if (const Value* m = b.g("max_tokens")) (void)m;
     t.grammar = b.str("grammar", o.grammar);
@@ -638,10 +657,12 @@ Task App::parse_task(const Value& body, Kind kind) {
             if (c && c->is_array()) {
                 for (auto& part : c->items()) {
                     std::string pt = part.is_object() ? Body{part}.str("type", "") : "";
-                    if (pt == "input_audio" || pt == "video_url")
-                        throw_error(500, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj", "server_error");
+                    if (pt == "input_audio" || pt == "audio_url")
+                        throw_error(400, "Audio modality is not supported by model " + model_id, "invalid_request_error");
+                    if (pt == "video_url")
+                        throw_error(400, "Video modality is not supported by model " + model_id, "invalid_request_error");
                     if (pt == "image_url" || pt == "input_image" || pt == "image") {
-                        if (!venc) throw_error(500, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj", "server_error");
+                        if (!venc) throw_error(400, "Image modality is not supported by model " + model_id, "invalid_request_error");
                         std::string url;
                         if (const Value* iu = part.find("image_url")) url = iu->is_string() ? iu->as_string() : (iu->is_object() && iu->find("url") && iu->find("url")->is_string() ? iu->find("url")->as_string() : "");
                         else if (const Value* iu2 = part.find("url"); iu2 && iu2->is_string()) url = iu2->as_string();
@@ -676,31 +697,84 @@ Task App::parse_task(const Value& body, Kind kind) {
         ci.tool_choice = tool_choice;
         ci.parallel_tool_calls = b.boolean("parallel_tool_calls", false);
         ci.add_generation_prompt = b.boolean("add_generation_prompt", true);
-        Value kwargs = Value::object();
-        if (!o.chat_template_kwargs.empty()) { try { kwargs = jd::parse(o.chat_template_kwargs); } catch (...) {} }
+        Value server_kwargs = Value::object();
+        if (!o.chat_template_kwargs.empty()) { try { server_kwargs = jd::parse(o.chat_template_kwargs); } catch (...) {} }
+        Value client_kwargs = Value::object();
         if (const Value* k = b.g("chat_template_kwargs")) {
             if (!k->is_object()) type_err("chat_template_kwargs", "object", *k);
-            for (auto& m : k->members()) kwargs.set(m.first, m.second);
+            client_kwargs = *k;
         }
-        if (o.reasoning == 0) ci.enable_thinking = false;
-        if (o.reasoning_budget == 0) ci.enable_thinking = false;
-        if (const Value* v = kwargs.find("enable_thinking")) {
-            if (v->is_bool()) ci.enable_thinking = v->as_bool();
-            else if (v->is_string()) throw_error(400, "invalid type for \"enable_thinking\" (expected boolean, got string)");
-        }
-        const bool inkling = tok.token_id("<|content_thinking|>") >= 0;
-        ci.reasoning_effort = o.reasoning_effort;
-        if (const Value* v = kwargs.find("reasoning_effort"); v && v->is_string()) ci.reasoning_effort = v->as_string();
-        if (const Value* re = b.g("reasoning_effort")) {
-            if (re->is_string()) {
-                std::string e = re->as_string();
-                if (e == "none") {
-                    ci.enable_thinking = false;
-                    ci.reasoning_effort.clear();
-                    if (inkling) kwargs.set("reasoning_effort", "none");
-                }
-                else if (!e.empty()) ci.reasoning_effort = e == "high" ? "xhigh" : e == "minimal" ? "low" : e;
+        Value kwargs = Value::object();
+        if (server_kwargs.is_object()) {
+            for (auto& m : server_kwargs.members()) {
+                if (m.first != "enable_thinking" && m.first != "reasoning_effort") kwargs.set(m.first, m.second);
             }
+        }
+        for (auto& m : client_kwargs.members()) {
+            if (m.first != "enable_thinking" && m.first != "reasoning_effort") kwargs.set(m.first, m.second);
+        }
+
+        const bool inkling = tok.token_id("<|content_thinking|>") >= 0;
+        auto is_disable_effort = [](const std::string& e) { return e == "none" || e == "off"; };
+
+        // 1. Server/preset defaults (never trigger intra-request client conflict errors)
+        std::optional<bool> srv_think;
+        if (o.reasoning == 0 || o.reasoning_budget == 0) srv_think = false;
+        else if (o.reasoning == 1) srv_think = true;
+        if (const Value* v = server_kwargs.find("enable_thinking"); v && v->is_bool()) srv_think = v->as_bool();
+        std::string srv_effort = o.reasoning_effort;
+        if (const Value* v = server_kwargs.find("reasoning_effort"); v && v->is_string()) srv_effort = v->as_string();
+
+        // 2. Explicit client fields (request body & chat_template_kwargs)
+        std::optional<bool> cli_think;
+        if (const Value* v = client_kwargs.find("enable_thinking"); v && !v->is_null()) {
+            if (v->is_bool()) cli_think = v->as_bool();
+            else throw_error(400, "invalid type for \"enable_thinking\" (expected boolean, got " + std::string(tname(*v)) + ")");
+        }
+        std::optional<std::string> cli_effort;
+        const Value* kw_re = client_kwargs.find("reasoning_effort");
+        if (kw_re && !kw_re->is_null() && !kw_re->is_string()) type_err("chat_template_kwargs.reasoning_effort", "string", *kw_re);
+        const Value* top_re = b.g("reasoning_effort");
+        if (top_re && !top_re->is_string()) type_err("reasoning_effort", "string", *top_re);
+        if (kw_re && !kw_re->is_null() && top_re) {
+            if (kw_re->as_string() != top_re->as_string())
+                throw_error(400, "Conflicting reasoning_effort values in request body and chat_template_kwargs");
+            cli_effort = top_re->as_string();
+        } else if (top_re) {
+            cli_effort = top_re->as_string();
+        } else if (kw_re && !kw_re->is_null()) {
+            cli_effort = kw_re->as_string();
+        }
+
+        // 3. Validate contradictions strictly between explicit client parameters
+        if (cli_think.has_value() && cli_effort.has_value() && !cli_effort->empty()) {
+            const bool off_eff = is_disable_effort(*cli_effort);
+            if (!*cli_think && !off_eff)
+                throw_error(400, "Conflicting thinking settings: enable_thinking=false with reasoning_effort=" + *cli_effort + ".");
+            if (*cli_think && off_eff)
+                throw_error(400, "Conflicting thinking settings: enable_thinking=true with reasoning_effort=" + *cli_effort + ".");
+        }
+
+        // 4. Resolve effective (enable_thinking, reasoning_effort): explicit client settings override preset defaults
+        auto apply_off_effort = [&](const std::string& e) {
+            ci.enable_thinking = false;
+            if (inkling) ci.reasoning_effort = "none";
+            else if (e == "off") ci.reasoning_effort = "off";
+            else ci.reasoning_effort.clear();
+        };
+        if (cli_think.has_value() && cli_effort.has_value() && !cli_effort->empty()) {
+            if (!*cli_think) apply_off_effort(*cli_effort);
+            else { ci.enable_thinking = true; ci.reasoning_effort = *cli_effort; }
+        } else if (cli_think.has_value()) {
+            if (!*cli_think) apply_off_effort("");
+            else { ci.enable_thinking = true; ci.reasoning_effort = is_disable_effort(srv_effort) ? std::string() : srv_effort; }
+        } else if (cli_effort.has_value() && !cli_effort->empty()) {
+            if (is_disable_effort(*cli_effort)) apply_off_effort(*cli_effort);
+            else { ci.enable_thinking = true; ci.reasoning_effort = *cli_effort; }
+        } else {
+            if (srv_think.has_value() && !*srv_think) apply_off_effort("");
+            else if (is_disable_effort(srv_effort)) apply_off_effort(srv_effort);
+            else { ci.enable_thinking = srv_think; ci.reasoning_effort = srv_effort; }
         }
         const auto tool_cycle = has_tools && tool_choice == "auto" && inkling
             ? repeated_tool_cycle(ci.messages) : ToolCycle{};
