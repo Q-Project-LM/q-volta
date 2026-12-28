@@ -1492,6 +1492,11 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     if (!on_chunk(ck)) { r.aborted = true; break; }
                     ck = Chunk();
                 }
+                const bool token_in_reasoning = forced.empty() && !budget_hit && in_reasoning();
+                if (token_in_reasoning) {
+                    if (reason_start == std::string::npos && !r.tokens.empty()) reason_start = r.tokens.size() - 1;
+                    ++reason_toks;
+                }
                 if (budget >= 0 && n >= budget) {
                     if (!o.log_disable && in_reasoning()) {
                         std::fprintf(stderr,
@@ -1592,9 +1597,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     }
                 }
                 // --reasoning-budget N & reasoning loop-guard: close thinking block cleanly at chunk boundary
-                if (forced.empty() && !budget_hit && in_reasoning()) {
-                    if (reason_start == std::string::npos && !r.tokens.empty()) reason_start = r.tokens.size() - 1;
-                    ++reason_toks;
+                if (token_in_reasoning) {
                     auto close_thinking = [&]() {
                         const bool ink = t.tool_fmt == ToolFormat::Inkling;
                         const std::string tail = ink ? "<|end_message|><|message_model|><|content_text|>" : "\n" + t.think_end + "\n\n";
@@ -1736,6 +1739,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 }
             }
             r.think_end_pos = think_end_offset;
+            r.n_reasoning = reason_toks;
             r.predicted_ms = ms(td0, now());
             if (std::getenv("QV_MTP_DEBUG")) { qv::MtpStats ms_; eng->mtp_stats(ms_); std::fprintf(stderr, "[qv_server] mtp stats: cycles=%ld accepted=%ld plain_steps=%ld\n", ms_.cycles, ms_.accepted, ms_.plain_steps); }
             if (r.tokens_cached == 0) r.tokens_cached = (int)cached_.size();
@@ -1769,16 +1773,20 @@ done:
         const auto [l1_bytes, l1_cnt] = l1_stats();
         const size_t l2_bytes = parked_pool_.total_bytes();
         const size_t l2_cnt = parked_pool_.size();
+        const double prompt_tps = (r.n_prompt_eval > 0 && r.prompt_ms > 0) ? 1e3 * r.n_prompt_eval / r.prompt_ms : 0.0;
+        const double gen_tps = r.predicted_ms > 0 ? 1e3 * r.n_decoded / r.predicted_ms : 0.0;
         if (l1_cnt > 0 || l2_cnt > 0 || (eng && (eng->has_checkpoint() || eng->has_kv_checkpoint()))) {
             std::fprintf(stderr,
-                         "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d stop=%s%s prompt=%.0fms gen=%.0fms (%.2f tok/s) ckpt=L1:%.1fMB(%zu) L2:%.1f/%dMB(%zu/%d)\n",
-                         sid, N, r.n_cache, r.n_decoded, r.stop_type.c_str(), r.aborted ? " (client aborted)" : "",
-                         r.prompt_ms, r.predicted_ms, r.predicted_ms > 0 ? 1e3 * r.n_decoded / r.predicted_ms : 0.0,
+                         "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d reason=%d stop=%s%s prompt=%.0fms (%.2f tok/s) gen=%.0fms (%.2f tok/s) ckpt=L1:%.1fMB(%zu) L2:%.1f/%dMB(%zu/%d)\n",
+                         sid, N, r.n_cache, r.n_decoded, r.n_reasoning, r.stop_type.c_str(), r.aborted ? " (client aborted)" : "",
+                         r.prompt_ms, prompt_tps, r.predicted_ms, gen_tps,
                          l1_bytes / (1024.0 * 1024.0), l1_cnt,
                          l2_bytes / (1024.0 * 1024.0), o.checkpoint_ram_mb, l2_cnt, o.checkpoint_slots);
         } else {
-            std::fprintf(stderr, "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d stop=%s%s prompt=%.0fms gen=%.0fms (%.2f tok/s)\n", sid, N, r.n_cache, r.n_decoded,
-                         r.stop_type.c_str(), r.aborted ? " (client aborted)" : "", r.prompt_ms, r.predicted_ms, r.predicted_ms > 0 ? 1e3 * r.n_decoded / r.predicted_ms : 0.0);
+            std::fprintf(stderr,
+                         "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d reason=%d stop=%s%s prompt=%.0fms (%.2f tok/s) gen=%.0fms (%.2f tok/s)\n",
+                         sid, N, r.n_cache, r.n_decoded, r.n_reasoning, r.stop_type.c_str(), r.aborted ? " (client aborted)" : "",
+                         r.prompt_ms, prompt_tps, r.predicted_ms, gen_tps);
         }
     }
     if (const char* lg = std::getenv("QV_LOG_GEN")) {  // debug: dump the tail of the prompt and the head of the generation

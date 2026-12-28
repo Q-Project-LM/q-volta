@@ -107,7 +107,7 @@ struct GenResult {
     std::vector<TokProb> probs;
     std::string stop_type = "none", stopping_word;  // none | eos | word | limit
     bool truncated = false, aborted = false, has_new_line = false;
-    int n_prompt = 0, n_cache = 0, n_prompt_eval = 0, n_decoded = 0, tokens_cached = 0, id_slot = 0;
+    int n_prompt = 0, n_cache = 0, n_prompt_eval = 0, n_decoded = 0, n_reasoning = 0, tokens_cached = 0, id_slot = 0;
     size_t think_end_pos = std::string::npos;
     double prompt_ms = 0, predicted_ms = 0;
 };
