@@ -6,6 +6,7 @@ Uses `--backend mock` (no GPU weights required).
 """
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -443,6 +444,72 @@ def test_block_d_max_model_len_router(router_srv):
     assert by_id2["qwen4-high"]["max_model_len"] == 32768
 
 
+_TASK_DONE_RE = re.compile(
+    r"\[qv_server\] slot \d+ task done: "
+    r"prompt=(\d+) cached=(\d+) gen=(\d+) reason=(\d+) stop=(\w+)(?: \(client aborted\))? "
+    r"prompt=(\d+)ms \((\d+\.\d{2}) tok/s\) gen=(\d+)ms \((\d+\.\d{2}) tok/s\)"
+)
+
+
+def _last_task_done(log_path, offset):
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        f.seek(offset)
+        tail = f.read()
+    matches = _TASK_DONE_RE.findall(tail)
+    assert matches, f"expected task done log line with prefill tok/s and reason count, got:\n{tail[-1000:]}"
+    return matches[-1]
+
+
+def test_task_done_log_prefill_and_reasoning(router_srv, qwen4_tmpl):
+    # 1) Thinking OFF -> reason=0 and prefill tok/s present
+    off0 = os.path.getsize(router_srv.log.name)
+    st, _, _ = router_srv.req(
+        "POST",
+        "/v1/chat/completions",
+        _chat("qwen4-high", {"max_tokens": 4, "chat_template_kwargs": {"enable_thinking": False}}),
+    )
+    assert st == 200
+    m = _last_task_done(router_srv.log.name, off0)
+    prompt_n, cached_n, gen_n, reason_n = map(int, m[:4])
+    assert prompt_n > 0 and gen_n == 4 and reason_n == 0 and m[4] == "limit", m
+    assert float(m[6]) >= 0.0 and float(m[8]) >= 0.0, m
+
+    # 2) Thinking ON truncated at max_tokens=4 -> all 4 tokens counted in reason
+    off1 = os.path.getsize(router_srv.log.name)
+    st, _, _ = router_srv.req(
+        "POST",
+        "/v1/chat/completions",
+        _chat("qwen4-high", {"max_tokens": 4, "reasoning_effort": "high"}),
+    )
+    assert st == 200
+    m = _last_task_done(router_srv.log.name, off1)
+    gen_n, reason_n = int(m[2]), int(m[3])
+    assert gen_n == 4 and reason_n == 4 and m[4] == "limit", m
+
+    # 3) Thinking ON with </think> transition -> 0 < reason < gen and stop=eos
+    srv = T.Srv(
+        T.qv_cmd(
+            "--ctx-size", "4096", "--parallel", "1",
+            "--chat-template-file", qwen4_tmpl,
+            "--mock-text", "step one two</think>final answer here",
+        ),
+        name="proto_log_think",
+    )
+    try:
+        off2 = os.path.getsize(srv.log.name)
+        st, _, body = srv.req(
+            "POST",
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "reasoning_effort": "high"},
+        )
+        assert st == 200, (st, body)
+        m = _last_task_done(srv.log.name, off2)
+        gen_n, reason_n = int(m[2]), int(m[3])
+        assert 0 < reason_n < gen_n and m[4] == "eos", m
+    finally:
+        srv.stop()
+
+
 def _run_standalone():
     q4 = _write_temp(QWEN4_TEMPLATE, ".jinja")
     ink_tok = _make_inkling_tokenizer(T.TOKJSON)
@@ -460,6 +527,7 @@ def _run_standalone():
             ("test_block_c_unsupported_modalities", lambda: test_block_c_unsupported_modalities(ssrv)),
             ("test_block_d_max_model_len_single", lambda: test_block_d_max_model_len_single(ssrv)),
             ("test_block_d_max_model_len_router", lambda: test_block_d_max_model_len_router(rsrv)),
+            ("test_task_done_log_prefill_and_reasoning", lambda: test_task_done_log_prefill_and_reasoning(rsrv, q4)),
         ]
         for name, fn in tests:
             fn()
